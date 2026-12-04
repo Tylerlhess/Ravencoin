@@ -194,7 +194,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nOverrideMinerConfirmationWindow = 2016;
         // RIP-25: PQ-only asset deployment
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].bit = 13;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nStartTime = 1861920000; // 2029-01-01 00:00:00 UTC
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nStartTime = 1814400000; // 2027-07-01 00:00:00 UTC, with native PQ
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nTimeout = 1909094400; // 2030-07-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nOverrideRuleChangeActivationThreshold = 1714;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nOverrideMinerConfirmationWindow = 2016;
