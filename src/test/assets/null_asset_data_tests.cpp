@@ -93,6 +93,8 @@ BOOST_FIXTURE_TEST_SUITE(null_asset_data_tests, BasicTestingSetup)
 
         BOOST_CHECK(!CheckTransaction(tx, state));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-null-data-asset-name-empty");
+    }
+
     BOOST_AUTO_TEST_CASE(p2ah_typed_null_data_roundtrip_test)
     {
         BOOST_TEST_MESSAGE("Running P2AH typed null-data roundtrip");
@@ -144,6 +146,38 @@ BOOST_FIXTURE_TEST_SUITE(null_asset_data_tests, BasicTestingSetup)
         CTxDestination decoded;
         BOOST_CHECK(ExtractDestination(nullDataScript, decoded));
         BOOST_CHECK(decoded.type() == typeid(CKeyID));
+    }
+
+    BOOST_AUTO_TEST_CASE(typed_null_data_is_opaque_before_p2ah_activation_test)
+    {
+        BOOST_TEST_MESSAGE("Running typed null-data deployment gate");
+
+        // Core 4.8.x relays and mines this as an opaque output.
+        CScript typedGarbage;
+        typedGarbage << OP_RVN_ASSET << std::vector<unsigned char>(21, 0x07) << std::vector<unsigned char>{0xff};
+        BOOST_CHECK(typedGarbage.IsTypedNullAssetTxDataScript());
+        BOOST_CHECK(!typedGarbage.IsNullAssetTxDataScript());
+        BOOST_CHECK(!typedGarbage.IsNullAsset());
+        BOOST_CHECK(typedGarbage.IsNullAssetTxDataScript(true));
+        BOOST_CHECK(typedGarbage.IsNullAsset(true));
+
+        CMutableTransaction mtx;
+        mtx.vin.resize(1);
+        mtx.vin[0].prevout = COutPoint(uint256S("0x01"), 0);
+        mtx.vout.emplace_back(CTxOut(COIN, GetScriptForDestination(DecodeDestination(GetParams().GlobalBurnAddress()))));
+        mtx.vout.emplace_back(CTxOut(0, typedGarbage));
+        CTransaction tx(mtx);
+
+        const TxAssetDeploymentContext beforeAuth{true, true, true, true, true, true, false, false};
+        const TxAssetDeploymentContext afterAuth{true, true, true, true, true, true, true, false};
+
+        CValidationState state;
+        BOOST_CHECK(CheckTransaction(tx, state, true, false, true, nullptr, true));
+        BOOST_CHECK(CheckTransaction(tx, state, true, false, true, &beforeAuth));
+
+        CValidationState activeState;
+        BOOST_CHECK(!CheckTransaction(tx, activeState, true, false, true, &afterAuth));
+        BOOST_CHECK_EQUAL(activeState.GetRejectReason(), "bad-txns-null-asset-data-serialization");
     }
 
 

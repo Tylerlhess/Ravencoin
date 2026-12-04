@@ -278,17 +278,10 @@ void AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, uint2
                         break;
                     }
                 }
-            } else if (tx.IsIssueMineableAsset()) {
-                if (IsMineableAssetsDeployed() && pmineabledb && assetsCache) {
-                    if (!RegisterMineableScheduleFromTx(tx, nHeight, blockHash, *pmineabledb, assetsCache))
-                        error("%s: Failed to register mineable schedule", __func__);
-                }
-            } else if (tx.IsReissueMineableAsset()) {
-                if (IsMineableAssetsDeployed() && pmineabledb) {
-                    if (!ExtendMineableScheduleFromTx(tx, nHeight, *pmineabledb))
-                        error("%s: Failed to extend mineable schedule", __func__);
-                }
             }
+            // Mineable schedules are applied by ConnectBlock and
+            // RollforwardBlock on the block's mineable layer, so a template
+            // check, a failed block or a reorg never writes the database.
         }
     }
     /** RVN END */
@@ -379,8 +372,11 @@ void AddCoins(CCoinsViewCache& cache, const CTransaction &tx, int nHeight, uint2
                 }
 
                 CScript script = tx.vout[i].scriptPubKey;
-                if (script.IsNullAsset()) {
-                    if (script.IsNullAssetTxDataScript()) {
+                // Typed tag outputs only change asset state where the block's
+                // parent has P2AH active; DisconnectBlock reads the same flag.
+                const bool fTypedNullAssetData = pAssetContext && pAssetContext->fAssetAuthDeployed;
+                if (script.IsNullAsset(fTypedNullAssetData)) {
+                    if (script.IsNullAssetTxDataScript(fTypedNullAssetData)) {
                         CNullAssetTxData data;
                         std::string address;
                         AssetNullDataFromScript(script, data, address);

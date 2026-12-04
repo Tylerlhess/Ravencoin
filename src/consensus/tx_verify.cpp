@@ -5,6 +5,7 @@
 
 #include <assets/assets.h>
 #include <assets/mineable.h>
+#include <assets/mineabledb.h>
 #include <script/standard.h>
 #include <util.h>
 #include <validation.h>
@@ -187,6 +188,11 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
     bool fContainsNewRestrictedAsset = false;
     bool fContainsRestrictedAssetReissue = false;
     bool fContainsNullAssetVerifierTx = false;
+    // The typed (push21) null asset data form is opaque to Core 4.8.x. Only
+    // interpret it where P2AH is active for the candidate block. Context-free
+    // block checks never interpret it; ContextualCheckBlock repeats the check.
+    const bool fTypedNullAssetData = !fContextFreeBlockCheck &&
+        (pAssetContext ? pAssetContext->fAssetAuthDeployed : AreAssetAuthDeployed());
     int nCountAddTagOuts = 0;
     for (const auto& txout : tx.vout)
     {
@@ -199,13 +205,16 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-txouttotal-toolarge");
 
         /** RVN START */
-        // Find and handle all new OP_RVN_ASSET null data transactions
-        if (txout.scriptPubKey.IsNullAsset()) {
+        // Find and handle all new OP_RVN_ASSET null data transactions.
+        // Core 4.8.x relays and mines the typed (push21) tag form as an
+        // opaque output, so it is only interpreted where P2AH is active for
+        // the candidate block. Context-free block checks defer it.
+        if (txout.scriptPubKey.IsNullAsset(fTypedNullAssetData)) {
             CNullAssetTxData data;
             std::string address;
             std::string strError = "";
 
-            if (txout.scriptPubKey.IsNullAssetTxDataScript()) {
+            if (txout.scriptPubKey.IsNullAssetTxDataScript(fTypedNullAssetData)) {
                 if (!AssetNullDataFromScript(txout.scriptPubKey, data, address))
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-null-asset-data-serialization");
 
@@ -399,8 +408,8 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
         if (!fContextFreeBlockCheck &&
             (pAssetContext ? pAssetContext->fCoinbaseCheckAssetsDeployed : AreCoinbaseCheckAssetsDeployed())) {
             for (auto vout : tx.vout) {
-                if (vout.scriptPubKey.IsAssetScript() || vout.scriptPubKey.IsNullAsset()) {
-                    if (IsMineableAssetsDeployed()) {
+                if (vout.scriptPubKey.IsAssetScript() || vout.scriptPubKey.IsNullAsset(fTypedNullAssetData)) {
+                    if (pAssetContext ? pAssetContext->fMineableAssetsDeployed : IsMineableAssetsDeployed()) {
                         CAssetTransfer transfer;
                         std::string address;
                         if (IsMineableCoinbaseAssetOutput(vout, transfer, address))
@@ -481,7 +490,10 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
         }
 
     } else if (tx.IsIssueMineableAsset()) {
-        if (!IsMineableAssetsDeployed())
+        // Context-free block checks leave the deployment gate to the
+        // contextual pass, which reads the parent block's state.
+        if (!fContextFreeBlockCheck &&
+            !(pAssetContext ? pAssetContext->fMineableAssetsDeployed : IsMineableAssetsDeployed()))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-not-active");
 
         std::string strError;
@@ -497,7 +509,8 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
             return state.DoS(100, false, REJECT_INVALID, strError);
 
     } else if (tx.IsReissueMineableAsset()) {
-        if (!IsMineableAssetsDeployed())
+        if (!fContextFreeBlockCheck &&
+            !(pAssetContext ? pAssetContext->fMineableAssetsDeployed : IsMineableAssetsDeployed()))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-not-active");
 
         std::string strError;
@@ -725,7 +738,7 @@ bool Consensus::CheckTxPQAssets(const CTransaction& tx, CValidationState& state,
 }
 
 //! Check to make sure that the inputs and outputs CAmount match exactly.
-bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, CAssetsCache* assetCache, bool fCheckMempool, std::vector<std::pair<std::string, uint256> >& vPairReissueAssets, const bool fTransferOverflowActive, const bool fRunningUnitTests, std::set<CMessage>* setMessages, int64_t nBlocktime,   std::vector<std::pair<std::string, CNullAssetTxData>>* myNullAssetData, const TxAssetDeploymentContext* pAssetContext, bool fAssetAuthDeployed)
+bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, CAssetsCache* assetCache, bool fCheckMempool, std::vector<std::pair<std::string, uint256> >& vPairReissueAssets, const bool fTransferOverflowActive, const bool fRunningUnitTests, std::set<CMessage>* setMessages, int64_t nBlocktime,   std::vector<std::pair<std::string, CNullAssetTxData>>* myNullAssetData, const TxAssetDeploymentContext* pAssetContext, bool fAssetAuthDeployed, CMineableAssetsView* pMineableView)
 {
     // are the actual inputs available?
     if (!inputs.HaveInputs(tx)) {
@@ -846,12 +859,17 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (fCheckMempool && txout.scriptPubKey.IsAssetAuthScript() && !fAssetAuthDeployed)
                 return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-assetauth-not-active", false, "", tx.GetHash());
 
-            if (txout.scriptPubKey.IsNullAsset()) {
+            // Same policy for the typed tag form: blocks keep it as an opaque
+            // output before activation, the mempool does not relay it.
+            if (fCheckMempool && txout.scriptPubKey.IsTypedNullAssetTxDataScript() && !fAssetAuthDeployed)
+                return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-null-asset-data-p2ah-before-assetauth-active", false, "", tx.GetHash());
+
+            if (txout.scriptPubKey.IsNullAsset(fAssetAuthDeployed)) {
                 if (!fRestrictedAssetsDeployed)
                     return state.DoS(100, false, REJECT_INVALID,
                                      "bad-tx-null-asset-data-before-restricted-assets-activated");
 
-                if (txout.scriptPubKey.IsNullAssetTxDataScript()) {
+                if (txout.scriptPubKey.IsNullAssetTxDataScript(fAssetAuthDeployed)) {
                     if (!ContextualCheckNullAssetTxOut(txout, assetCache, strError, myNullAssetData, fAssetAuthDeployed))
                         return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
                 } else if (txout.scriptPubKey.IsNullGlobalRestrictionAssetTxDataScript()) {
@@ -982,7 +1000,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (!ContextualCheckReissueAsset(assetCache, reissue_asset, strError, tx, pAssetContext))
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-reissue-contextual-" + strError, false, "", tx.GetHash());
         } else if (tx.IsIssueMineableAsset()) {
-            if (!IsMineableAssetsDeployed())
+            if (!(pAssetContext ? pAssetContext->fMineableAssetsDeployed : IsMineableAssetsDeployed()))
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-not-active", false, "", tx.GetHash());
 
             CIssueMineable issue;
@@ -990,18 +1008,19 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (!IssueMineableFromTransaction(tx, issue, address)) {
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-serialization-failed", false, "", tx.GetHash());
             }
-            if (!ContextualCheckIssueMineable(assetCache, issue, address, 0, strError))
+            // Block validation passes the block's mineable layer; the mempool
+            // reads the tip.
+            CMineableAssetsView* mineableView = pMineableView ? pMineableView : pmineablecache;
+            if (!ContextualCheckIssueMineable(assetCache, mineableView, issue, address, 0, strError))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
         } else if (tx.IsReissueMineableAsset()) {
-            if (!IsMineableAssetsDeployed())
+            if (!(pAssetContext ? pAssetContext->fMineableAssetsDeployed : IsMineableAssetsDeployed()))
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-not-active", false, "", tx.GetHash());
 
-            CReissueMineableSchedule reissue;
-            std::string address;
-            if (!ReissueMineableFromTransaction(tx, reissue, address)) {
-                return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-reissue-serialization-failed", false, "", tx.GetHash());
-            }
-            if (!pmineabledb || !ContextualCheckReissueMineableSchedule(assetCache, *pmineabledb, reissue, address, strError))
+            CMineableAssetsView* mineableView = pMineableView ? pMineableView : pmineablecache;
+            if (!mineableView)
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-no-schedule-view", false, "", tx.GetHash());
+            if (!ContextualCheckReissueMineableTx(tx, *mineableView, strError))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
         } else if (tx.IsNewUniqueAsset()) {
             if (!ContextualCheckUniqueAssetTx(assetCache, strError, tx, pAssetContext))
