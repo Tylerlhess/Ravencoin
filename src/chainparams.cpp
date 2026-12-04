@@ -168,7 +168,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TRANSFER_OVERFLOW].nOverrideRuleChangeActivationThreshold = 1411; // Approx 70% of 2016
         consensus.vDeployments[Consensus::DEPLOYMENT_TRANSFER_OVERFLOW].nOverrideMinerConfirmationWindow = 2016;
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].bit = 15;
-        consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nStartTime = 1814400000; // 2027-07-01 00:00:00 UTC, with native PQ
+        consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nStartTime = 1803859200; // 2027-03-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nTimeout = 1861852799; // UTC: Sun Jan 1 2029 23:59:59
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nOverrideRuleChangeActivationThreshold = 1411;
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nOverrideMinerConfirmationWindow = 2016;
@@ -345,7 +345,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TRANSFER_OVERFLOW].nOverrideRuleChangeActivationThreshold = 1411; // Approx 70% of 2016
         consensus.vDeployments[Consensus::DEPLOYMENT_TRANSFER_OVERFLOW].nOverrideMinerConfirmationWindow = 2016;
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].bit = 15;
-        consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nStartTime = 1830316801;
+        consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nStartTime = 1767225600; // 2026-01-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nTimeout = 1861852799;
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nOverrideRuleChangeActivationThreshold = 1411;
         consensus.vDeployments[Consensus::DEPLOYMENT_MINEABLE_ASSETS].nOverrideMinerConfirmationWindow = 2016;
