@@ -406,12 +406,13 @@ namespace
 
 bool NullAssetDataScriptUsesTypedDestination(const CScript& scriptPubKey)
 {
-    return scriptPubKey.IsNullAssetTxDataScript() && scriptPubKey.size() > 1 && scriptPubKey[1] == 0x15;
+    return scriptPubKey.IsTypedNullAssetTxDataScript();
 }
 
 size_t NullAssetTxDataPayloadOffset(const CScript& scriptPubKey)
 {
-    if (!scriptPubKey.IsNullAssetTxDataScript())
+    // Decoder only: callers decide whether the typed form is active.
+    if (!scriptPubKey.IsNullAssetTxDataScript(true))
         return 0;
     if (scriptPubKey[1] == 0x14)
         return NULL_ASSET_DATA_PAYLOAD_OFFSET_LEGACY;
@@ -422,7 +423,8 @@ size_t NullAssetTxDataPayloadOffset(const CScript& scriptPubKey)
 
 bool NullAssetDataDestinationFromScript(const CScript& scriptPubKey, CTxDestination& dest)
 {
-    if (!scriptPubKey.IsNullAssetTxDataScript())
+    // Decoder only: callers decide whether the typed form is active.
+    if (!scriptPubKey.IsNullAssetTxDataScript(true))
         return false;
 
     if (scriptPubKey[1] == 0x14) {
@@ -520,10 +522,11 @@ bool IsValidDestination(const CTxDestination& dest) {
 
 bool IsSupportedAssetDestination(const CTxDestination& dest)
 {
-    return boost::get<CKeyID>(&dest) != nullptr;
+    return boost::get<CKeyID>(&dest) != nullptr || boost::get<CAssetAuthID>(&dest) != nullptr;
 }
 
 bool IsSupportedNullAssetDestination(const CTxDestination& dest)
 {
-    return boost::get<CKeyID>(&dest) != nullptr || boost::get<CScriptID>(&dest) != nullptr;
+    return boost::get<CKeyID>(&dest) != nullptr || boost::get<CScriptID>(&dest) != nullptr ||
+           boost::get<CAssetAuthID>(&dest) != nullptr;
 }
