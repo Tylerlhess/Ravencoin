@@ -188,13 +188,13 @@ public:
 
         // RIP-25: ML-DSA-44 witness-v2 deployment (historical DEPLOYMENT_PQ_HYBRID enum name retained)
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].bit = 12;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nStartTime = 1814400000; // 2027-07-01 00:00:00 UTC
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nStartTime = 1798761600; // 2027-01-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nTimeout = 1861920000; // 2029-01-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nOverrideRuleChangeActivationThreshold = 1714; // Approx 85% of 2016
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nOverrideMinerConfirmationWindow = 2016;
         // RIP-25: PQ-only asset deployment
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].bit = 13;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nStartTime = 1814400000; // 2027-07-01 00:00:00 UTC, with native PQ
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nStartTime = 1798761600; // 2027-01-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nTimeout = 1909094400; // 2030-07-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nOverrideRuleChangeActivationThreshold = 1714;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nOverrideMinerConfirmationWindow = 2016;
@@ -384,7 +384,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nOverrideRuleChangeActivationThreshold = 1310;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_HYBRID].nOverrideMinerConfirmationWindow = 2016;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].bit = 13;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nStartTime = 1806537600; // 2027-04-01 00:00:00 UTC
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nStartTime = 1767225600; // 2026-01-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nTimeout = 1853971200; // 2028-10-01 00:00:00 UTC
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nOverrideRuleChangeActivationThreshold = 1310;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nOverrideMinerConfirmationWindow = 2016;
