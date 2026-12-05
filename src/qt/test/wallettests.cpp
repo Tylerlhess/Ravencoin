@@ -152,7 +152,9 @@ void BumpFee(TransactionView& view, const uint256& txid, bool expectDisabled, st
 //     src/qt/test/test_raven-qt -platform cocoa    # macOS
 void TestGUI()
 {
-    QCOMPARE(TransactionRecord::RecommendedNumConfirmations, 60);
+    // QCOMPARE binds by reference; copy the in-class constant so it is not odr-used.
+    const int recommendedConfirmations = TransactionRecord::RecommendedNumConfirmations;
+    QCOMPARE(recommendedConfirmations, 60);
 
     // Set up wallet and chain with 105 blocks (5 mature blocks for spending).
     TestChain100Setup test;
