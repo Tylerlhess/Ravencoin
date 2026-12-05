@@ -178,6 +178,60 @@ recovery, asset and owner-token send and receive, and clean shutdown.
 Bit-13 asset activation behavior needs a controlled test environment
 because the public deployment has not activated.
 
+## Asset authorization and mineable asset deployments
+
+This release line also carries two asset deployments. Each is a separate
+BIP9 deployment with its own signal bit, and `getblockchaininfo` reports its
+state under `bip9_softforks`.
+
+| Deployment | Bit | `bip9_softforks` name | Mainnet window (UTC) | Mainnet threshold | Testnet window (UTC) | Testnet threshold |
+|------------|-----|------------------------|----------------------|-------------------|----------------------|-------------------|
+| P2AH asset authorization | 14 | `assetauth` | 2027-02-01 to 2028-02-01 | 1714/2016 | 2026-01-01 18:00 to 2028-02-01 | 1310/2016 |
+| Mineable assets | 15 | `mineable_assets` | 2027-03-01 to 2028-12-31 05:19:59 | 1714/2016 | 2026-01-01 to 2028-12-31 05:19:59 | 1310/2016 |
+
+P2AH adds pay-to-asset-hash outputs that are spent with owner-token
+authorization. The commands are `createassetauthaddress`,
+`getassetauthinfo` and `verifyassetauth`, plus the wallet commands
+`addassetauthaddress`, `listassetauthutxos` and `spendassetauth`. Mineable
+assets (`&NAME`) mint through optional coinbase claims; see
+[the mineable assets RIP](../rip-mineable-assets.md) and the
+`getmineableaccrual` command. Both are consensus changes. Validators must
+upgrade before either deployment becomes ACTIVE.
+
+The testnet windows for bits 13, 14 and 15 are already open. Testnet
+activation needs only enough miners running this release and signaling.
+
+## Other changes
+
+This release backports 32 non-consensus pull requests from the upstream
+repository. The [upstream backport record](../upstream-backports-4.8.1.md)
+lists every PR and how each conflict was resolved. Notable changes:
+
+- Wallet: selected inputs are shuffled after fee sizing, so input order no
+  longer reveals the wallet's coin ordering.
+- Wallet: a wallet restored from a mnemonic, in the GUI restore dialog or
+  with `-mnemonic`, rescans the chain from genesis on first start. Previously
+  the rescan began at the creation time of the new keys and missed earlier
+  transactions.
+- Wallet: new RPC `removewatchonly "address"`.
+- Wallet: `sendfromaddress` reads its comment, comment-to, confirmation-target
+  and fee-mode arguments from the documented positions.
+- Wallet: `getaccountaddress` reuses an existing receive address that has the
+  same label instead of creating a new one.
+- RPC: `decodescript` no longer reports a P2SH address for asset scripts.
+- RPC: address and asset index queries stop at the end of the matching key
+  range, and address balance totals no longer overflow.
+- RPC: rejected asset transactions report the validation debug message when
+  no reject reason is set.
+- P2P: orphan transactions are processed one at a time between other peers'
+  messages (backport of bitcoin#15644).
+- GUI: transactions show as "Confirming (n of 60 recommended
+  confirmations)" until they have 60 confirmations, up from 6, which is
+  about an hour at one-minute blocks. Other changes: a "Use available balance" button on the send page,
+  overview assets sorted by receipt time, restricted asset administrator
+  status, source addresses in transaction details, maximum asset amount
+  input, and several layout and message fixes.
+
 ## Qualification evidence and limits
 
 The available testnet active chain was replayed from genesis by a clean
