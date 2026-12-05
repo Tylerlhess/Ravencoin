@@ -4958,9 +4958,12 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
         selected_coins.insert(selected_coins.end(), setAssets.begin(), setAssets.end());
         Shuffle(selected_coins.begin(), selected_coins.end(), FastRandomContext());
 
+        // Same non-final sequence the fee loop used, so nLockTime stays enforced
+        // and the transaction size matches the fee estimate.
+        const uint32_t nSelectedSequence = CTxIn::SEQUENCE_FINAL - 1;
         txNew.vin.clear();
         for (const auto& coin : selected_coins)
-            txNew.vin.push_back(CTxIn(coin.outpoint, CScript(), nSequence));
+            txNew.vin.push_back(CTxIn(coin.outpoint, CScript(), nSelectedSequence));
 
         if (sign)
         {
