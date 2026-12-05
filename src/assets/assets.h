@@ -67,6 +67,7 @@ class CCoinControl;
 struct CBlockAssetUndo;
 class COutput;
 struct TxAssetDeploymentContext;
+class CValidationState;
 
 // 2500 * 82 Bytes == 205 KB (kilobytes) of memory
 #define MAX_CACHE_ASSETS_SIZE 2500
@@ -604,6 +605,9 @@ std::string DecodeAssetData(std::string encoded);
 std::string EncodeAssetData(std::string decoded);
 std::string DecodeIPFS(std::string encoded);
 std::string EncodeIPFS(std::string decoded);
+
+//! User-facing message for a rejected asset transaction
+std::string GetAssetTransactionErrorMessage(const CValidationState& state);
 
 #ifdef ENABLE_WALLET
 

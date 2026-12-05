@@ -4859,6 +4859,13 @@ std::string EncodeIPFS(std::string decoded){
     return EncodeBase58(unsignedCharData);
 };
 
+//! Prefer the reject reason, but keep debug-only messages visible to the user.
+std::string GetAssetTransactionErrorMessage(const CValidationState& state)
+{
+    const std::string rejectReason = state.GetRejectReason();
+    return rejectReason.empty() ? FormatStateMessage(state) : rejectReason;
+}
+
 #ifdef ENABLE_WALLET
 namespace {
 
@@ -5692,7 +5699,7 @@ bool SendAssetTransaction(CWallet* pwallet, CWalletTx& transaction, CReserveKey&
 {
     CValidationState state;
     if (!pwallet->CommitTransaction(transaction, reserveKey, g_connman.get(), state)) {
-        error = std::make_pair(RPC_WALLET_ERROR, strprintf("Error: The transaction was rejected! Reason given: %s", state.GetRejectReason()));
+        error = std::make_pair(RPC_WALLET_ERROR, strprintf("Error: The transaction was rejected! Reason given: %s", GetAssetTransactionErrorMessage(state)));
         return false;
     }
 
