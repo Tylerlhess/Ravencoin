@@ -1178,8 +1178,7 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
 
         UniValue result(UniValue::VARR);
 
-        for (std::map<std::string, std::pair<CAmount, CAmount>>::const_iterator it = balances.begin();
-                it != balances.end(); it++) {
+        for (auto it = balances.cbegin(); it != balances.cend(); ++it) {
             UniValue balance(UniValue::VOBJ);
             balance.push_back(Pair("assetName", it->first));
             balance.push_back(Pair("balance", it->second.second));
