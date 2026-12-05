@@ -327,7 +327,7 @@ void MnemonicDialog3::on_acceptButton_clicked()
     BestEffortClear(MnemonicDialog3::ui->seedwordsEdit);
     BestEffortClear(MnemonicDialog3::ui->passphraseEdit);
 #if !TEST
-    SetPendingMnemonicInput(std::move(words), std::move(passphrase));
+    SetPendingMnemonicInput(std::move(words), std::move(passphrase), true);
 #endif
     Q_EMIT allCloseRequested();
 };

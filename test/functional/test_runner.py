@@ -109,6 +109,7 @@ BASE_SCRIPTS= [
     'wallet_pq_recovery.py',
     'wallet_restricted_multiwallet.py',
     'wallet_basic.py',
+    'wallet_mnemonic_rescan.py',
     'mempool_limit.py',
     'feature_assets.py',
     'wallet_asset_multiwallet.py',

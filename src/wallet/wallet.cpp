@@ -69,6 +69,7 @@ static_assert(CPQHDChain::SEED_SOURCE_BIP39 ==
 static CCriticalSection cs_pending_mnemonic;
 static SecureString pending_mnemonic_words;
 static SecureString pending_mnemonic_passphrase;
+static bool pending_mnemonic_imported = false;
 
 class ScopedSecureStringCleanser
 {
@@ -188,7 +189,7 @@ static bool MigrateLegacyBip39SeedId(CWallet& wallet)
     return true;
 }
 
-void SetPendingMnemonicInput(SecureString words, SecureString passphrase)
+void SetPendingMnemonicInput(SecureString words, SecureString passphrase, bool imported)
 {
     ScopedSecureStringCleanser cleanseWords(words);
     ScopedSecureStringCleanser cleansePassphrase(passphrase);
@@ -208,6 +209,7 @@ void SetPendingMnemonicInput(SecureString words, SecureString passphrase)
     ClearSecureString(pending_mnemonic_passphrase);
     pending_mnemonic_words.swap(lockedWords);
     pending_mnemonic_passphrase.swap(lockedPassphrase);
+    pending_mnemonic_imported = imported;
 }
 
 bool TakePendingMnemonicInput(
@@ -222,6 +224,7 @@ bool TakePendingMnemonicInput(
     passphraseOut.swap(pending_mnemonic_passphrase);
     ClearSecureString(pending_mnemonic_words);
     ClearSecureString(pending_mnemonic_passphrase);
+    pending_mnemonic_imported = false;
     return haveInput;
 }
 
@@ -230,6 +233,7 @@ void ClearPendingMnemonicInput()
     LOCK(cs_pending_mnemonic);
     ClearSecureString(pending_mnemonic_words);
     ClearSecureString(pending_mnemonic_passphrase);
+    pending_mnemonic_imported = false;
 }
 
 bool HasPendingMnemonicInput()
@@ -237,6 +241,12 @@ bool HasPendingMnemonicInput()
     LOCK(cs_pending_mnemonic);
     return !pending_mnemonic_words.empty() ||
         !pending_mnemonic_passphrase.empty();
+}
+
+bool IsPendingMnemonicInputImport()
+{
+    LOCK(cs_pending_mnemonic);
+    return pending_mnemonic_imported && !pending_mnemonic_words.empty();
 }
 
 /**
@@ -6093,6 +6103,7 @@ CWallet* CWallet:: CreateWalletFromFile(const std::string walletFile)
 
     int64_t nStart = GetTimeMillis();
     bool fFirstRun = true;
+    bool fMnemonicImport = false;
     std::unique_ptr<CWalletDBWrapper> dbw(new CWalletDBWrapper(&bitdb, walletFile));
     std::unique_ptr<CWallet> walletInstance(new CWallet(std::move(dbw)));
     DBErrors nLoadWalletRet = walletInstance->LoadWallet(fFirstRun, false);
@@ -6197,6 +6208,11 @@ CWallet* CWallet:: CreateWalletFromFile(const std::string walletFile)
                     return nullptr;
                 }
             }
+
+            // Restored words may own coins from any earlier block, so the
+            // first rescan must not start at the new key creation time.
+            fMnemonicImport = gArgs.IsArgSetAndNonEmpty("-mnemonic") ||
+                IsPendingMnemonicInputImport();
 
             // The HD chain, complete BIP39 domain, and initial keypool must
             // either become durable together or remain a true first-run wallet.
@@ -6334,7 +6350,7 @@ CWallet* CWallet:: CreateWalletFromFile(const std::string walletFile)
 
         // No need to read and scan block if block was created before
         // our wallet birthday (as adjusted for block time variability)
-        while (pindexRescan && walletInstance->nTimeFirstKey && (pindexRescan->GetBlockTime() < (walletInstance->nTimeFirstKey - TIMESTAMP_WINDOW))) {
+        while (!fMnemonicImport && pindexRescan && walletInstance->nTimeFirstKey && (pindexRescan->GetBlockTime() < (walletInstance->nTimeFirstKey - TIMESTAMP_WINDOW))) {
             pindexRescan = chainActive.Next(pindexRescan);
         }
 

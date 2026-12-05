@@ -43,8 +43,10 @@ extern unsigned int nTxConfirmTarget;
 extern bool bSpendZeroConfChange;
 extern bool fWalletRbf;
 
-/** Store GUI mnemonic input in locked memory until wallet creation consumes it. */
-void SetPendingMnemonicInput(SecureString words, SecureString passphrase);
+/** Store GUI mnemonic input in locked memory until wallet creation consumes it.
+ *  Set imported when the words restore an existing wallet rather than one
+ *  generated in this session, so wallet creation rescans the whole chain. */
+void SetPendingMnemonicInput(SecureString words, SecureString passphrase, bool imported = false);
 
 /** Consume GUI mnemonic input once and release the shared secure buffers. */
 bool TakePendingMnemonicInput(SecureString& wordsOut, SecureString& passphraseOut);
@@ -54,6 +56,9 @@ void ClearPendingMnemonicInput();
 
 /** Return whether unconsumed GUI mnemonic input exists. */
 bool HasPendingMnemonicInput();
+
+/** Return whether unconsumed GUI mnemonic input restores an existing wallet. */
+bool IsPendingMnemonicInputImport();
 
 static const unsigned int DEFAULT_KEYPOOL_SIZE = 1000;
 //! -paytxfee default
