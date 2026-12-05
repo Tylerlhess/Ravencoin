@@ -1706,8 +1706,12 @@ bool CWallet::GetAccountPubkey(CPubKey &pubKey, std::string strAccount, bool bFo
                 if (item.second.name != strAccount || item.second.purpose != "receive")
                     continue;
 
+                // Only reuse a key this wallet can sign for. GetPubKey also
+                // answers for watch-only keys (importpubkey/importmulti add
+                // "receive" entries), and handing those out as the account
+                // address would send payments to someone else's key.
                 const CKeyID* keyID = boost::get<CKeyID>(&item.first);
-                if (keyID && GetPubKey(*keyID, account.vchPubKey))
+                if (keyID && HaveKey(*keyID) && GetPubKey(*keyID, account.vchPubKey))
                     break;
             }
 
