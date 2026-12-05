@@ -174,7 +174,9 @@ QVariant AssetTableModel::data(const QModelIndex &index, int role) const
         case AssetIPFSHashRole:
             return QString::fromStdString(rec->ipfshash);
         case AssetDateRole:
-            return rec->nTime;
+            // int64_t is long on LP64 Linux, which QVariant cannot pick a
+            // constructor for; qlonglong keeps the full range for sorting.
+            return static_cast<qlonglong>(rec->nTime);
         case AssetIPFSHashDecorationRole:
         {
             if (index.column() == Quantity)
