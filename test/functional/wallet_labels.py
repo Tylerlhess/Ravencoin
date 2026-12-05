@@ -113,7 +113,7 @@ class WalletAccountsTest(RavenTestFramework):
 
         node.generate(101)
 
-        expected_account_balances = {"": 520000}
+        expected_account_balances = {"": 520000, receive_account: 0}
         for account in accounts:
             expected_account_balances[account] = 0
         
