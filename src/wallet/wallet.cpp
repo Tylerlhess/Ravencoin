@@ -4425,6 +4425,8 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
             std::map<std::string, CAmount> mapAssetsIn;
             std::set<uint256> requiredAnchorPrograms;
 
+            const uint32_t nSequence = CTxIn::SEQUENCE_FINAL - 1;
+
             // Start with no fee and loop until there is enough fee
             while (true)
             {
@@ -4831,8 +4833,6 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                 // to avoid conflicting with other possible uses of nSequence,
                 // and in the spirit of "smallest possible change from prior
                 // behavior."
-//                const uint32_t nSequence = coin_control.signalRbf ? MAX_BIP125_RBF_SEQUENCE : (CTxIn::SEQUENCE_FINAL - 1);
-                const uint32_t nSequence = CTxIn::SEQUENCE_FINAL - 1;
                 for (const auto& coin : setCoins)
                     txNew.vin.push_back(CTxIn(coin.outpoint,CScript(),
                                               nSequence));
@@ -4939,11 +4939,24 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
         if (nChangePosInOut == -1 || returnReservedKeyForPQChange)
             reservekey.ReturnKey();
 
+        // The fee calculation above relies on the deterministic set order.
+        // Shuffle only after sizing so the transaction does not fingerprint the
+        // wallet's coin ordering.
+        std::vector<CInputCoin> selected_coins;
+        selected_coins.reserve(setCoins.size() + setAssets.size());
+        selected_coins.insert(selected_coins.end(), setCoins.begin(), setCoins.end());
+        selected_coins.insert(selected_coins.end(), setAssets.begin(), setAssets.end());
+        Shuffle(selected_coins.begin(), selected_coins.end(), FastRandomContext());
+
+        txNew.vin.clear();
+        for (const auto& coin : selected_coins)
+            txNew.vin.push_back(CTxIn(coin.outpoint, CScript(), nSequence));
+
         if (sign)
         {
             CTransaction txNewConst(txNew);
             int nIn = 0;
-            for (const auto& coin : setCoins)
+            for (const auto& coin : selected_coins)
             {
                 const CScript& scriptPubKey = coin.txout.scriptPubKey;
                 SignatureData sigdata;
@@ -4962,28 +4975,6 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
 
                 nIn++;
             }
-            /** RVN START */
-            if (AreAssetsDeployed()) {
-                for (const auto &asset : setAssets) {
-                    const CScript &scriptPubKey = asset.txout.scriptPubKey;
-                    SignatureData sigdata;
-
-                    if (!ProduceSignature(
-                            TransactionSignatureCreator(
-                                this, &txNewConst, nIn, asset.txout.nValue,
-                                SIGHASH_ALL,
-                                GetParams().GetConsensus().pqSignatureContext),
-                            scriptPubKey, sigdata)) {
-                        strFailReason = _("Signing asset transaction failed");
-                        return false;
-                    } else {
-                        UpdateTransaction(txNew, nIn, sigdata);
-                    }
-
-                    nIn++;
-                }
-            }
-            /** RVN END */
         }
 
         // Record the exact native PQ anchor change output. Its address is a
