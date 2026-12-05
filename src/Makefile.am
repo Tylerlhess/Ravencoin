@@ -544,6 +544,10 @@ libraven_tx_core_a_LIBADD = \
 
 if ENABLE_WALLET
 libraven_tx_core_a_LIBADD += $(libraven_wallet_a_OBJECTS)
+# Automake leaves conditionally appended LIBADD objects out of the archive's
+# dependencies. Without this, a parallel build can archive a wallet object
+# while it is still being written.
+EXTRA_libraven_tx_core_a_DEPENDENCIES = $(libraven_wallet_a_OBJECTS)
 endif
 
 raven_tx_SOURCES = raven-tx.cpp
