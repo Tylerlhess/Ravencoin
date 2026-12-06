@@ -7,6 +7,7 @@
 #include <validation.h>
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
+#include <boost/algorithm/string/trim.hpp>
 #include <chainparams.h>
 #include <univalue/include/univalue.h>
 #include <core_io.h>
@@ -15,6 +16,7 @@
 #include <consensus/validation.h>
 #include <wallet/coincontrol.h>
 #include <utilmoneystr.h>
+#include <policy/policy.h>
 #include "assets/rewards.h"
 #include "assetsnapshotdb.h"
 #include "wallet/wallet.h"
@@ -68,6 +70,46 @@ bool AddDistributeRewardSnapshot(CWallet* p_wallet, CRewardSnapshot& p_rewardSna
     return true;
 }
 #endif
+
+bool ParseRewardExceptions(const std::string& p_strExceptions, std::set<std::string>& p_holderIDs, std::string& p_strError)
+{
+    p_holderIDs.clear();
+
+    std::vector<std::string> entries;
+    boost::split(entries, p_strExceptions, boost::is_any_of(ADDRESS_COMMA_DELIMITER));
+    for (std::string& entry : entries) {
+        boost::trim(entry);
+        if (entry.empty())
+            continue;
+
+        // Snapshots list holders by 20-byte ID. Users know a holder by its descriptor,
+        // its PQ address or its P2AH address as well, so accept those.
+        CKeyID holderID;
+        uint256 holderProgram;
+        if (DecodeProtectedAssetDestination(entry, holderID, holderProgram) ||
+            DecodePQAssetDestination(entry, holderID, holderProgram)) {
+            p_holderIDs.insert(EncodeDestination(holderID));
+            continue;
+        }
+
+        const CTxDestination dest = DecodeDestination(entry);
+        if (const WitnessV2PQDestination* key = boost::get<WitnessV2PQDestination>(&dest)) {
+            holderProgram = key->witnessProgram;
+        } else if (const WitnessV3PQScriptDestination* script = boost::get<WitnessV3PQScriptDestination>(&dest)) {
+            holderProgram = script->scriptHash;
+        } else if (const CAssetAuthID* auth = boost::get<CAssetAuthID>(&dest)) {
+            holderProgram = *auth;
+        } else if (IsValidDestination(dest)) {
+            p_holderIDs.insert(EncodeDestination(dest));
+            continue;
+        } else {
+            p_strError = strprintf("Invalid exception address: %s", entry);
+            return false;
+        }
+        p_holderIDs.insert(EncodeDestination(CKeyID(Hash160(holderProgram.begin(), holderProgram.end()))));
+    }
+    return true;
+}
 
 bool GenerateDistributionList(const CRewardSnapshot& p_rewardSnapshot, std::vector<OwnerAndAmount>& vecDistributionList)
 {
@@ -137,15 +179,11 @@ bool GenerateDistributionList(const CRewardSnapshot& p_rewardSnapshot, std::vect
 
     //  Remove exception addresses & amounts from the list
     std::set<std::string> exceptionAddressSet;
-    boost::split(exceptionAddressSet, p_rewardSnapshot.strExceptionAddresses, boost::is_any_of(ADDRESS_COMMA_DELIMITER));
-    // Snapshots list holders by 20-byte ID. Users know a P2AH by its own address and a
-    // PQ holder by its descriptor, so accept those as well.
-    const std::set<std::string> exceptionsAsGiven = exceptionAddressSet;
-    for (const std::string& exception : exceptionsAsGiven) {
-        CKeyID holderID;
-        uint256 holderProgram;
-        if (DecodeProtectedAssetDestination(exception, holderID, holderProgram))
-            exceptionAddressSet.insert(EncodeDestination(holderID));
+    std::string strExceptionError;
+    if (!ParseRewardExceptions(p_rewardSnapshot.strExceptionAddresses, exceptionAddressSet, strExceptionError)) {
+        // Paying could reach a holder that was meant to be excluded
+        LogPrint(BCLog::REWARDS, "%s: %s\n", __func__, strExceptionError);
+        return false;
     }
 
     std::set<OwnerAndAmount> nonExceptionOwnerships;
@@ -173,7 +211,7 @@ bool GenerateDistributionList(const CRewardSnapshot& p_rewardSnapshot, std::vect
     if (nonExceptionOwnerships.size() == 0) {
         LogPrint(BCLog::REWARDS, "%s: Ownership of '%s' includes only exception/burn addresses.\n", __func__,
                  p_rewardSnapshot.strOwnershipAsset.c_str());
-        return false;
+        return true;
     }
 
     LogPrint(BCLog::REWARDS, "%s: Total amount owned %d\n", __func__,
@@ -215,6 +253,94 @@ bool GenerateDistributionList(const CRewardSnapshot& p_rewardSnapshot, std::vect
 
 #ifdef ENABLE_WALLET
 
+enum class RewardShare { PAY, DUST, WITHHELD };
+
+/**
+ * Where one share goes. The form comes from the coins the holder had at the
+ * snapshot (see CAssetSnapshotDBEntry::holderForms), so it doesn't matter what
+ * the holder has done since. A holder ID is the P2PKH encoding of a hash nobody
+ * has a key to, so a holder without a proven form is never paid at that encoding.
+ *
+ * A share is decided on its own and stays at its place in the list, so the
+ * contents of a batch can't move when the dust limit or the wallet's funds change.
+ */
+static RewardShare GetRewardShare(const CRewardSnapshot& p_rewardSnapshot, const CAssetSnapshotDBEntry& p_snapshotEntry,
+                                  const OwnerAndAmount& p_share, CScript& p_script, std::string& p_strDestination)
+{
+    CTxDestination dest = DecodeDestination(p_share.address);
+    p_strDestination = p_share.address;
+
+    auto form = p_snapshotEntry.holderForms.find(p_share.address);
+    if (form != p_snapshotEntry.holderForms.end()) {
+        const CSnapshotHolderForm& holder = form->second;
+        if (holder.nVersion == 3)
+            dest = WitnessV3PQScriptDestination(holder.program);
+        else if (holder.nVersion == 4)
+            dest = CAssetAuthID(holder.program);
+        else if (holder.nVersion == 2)
+            dest = WitnessV2PQDestination(holder.program);
+        else
+            return RewardShare::WITHHELD;
+        p_strDestination = EncodeProtectedAssetDestination(holder.nVersion, holder.program);
+    }
+
+    p_script = GetScriptForDestination(dest);
+    if (p_rewardSnapshot.strDistributionAsset == "RVN" && IsDust(CTxOut(p_share.amount, p_script), ::dustRelayFee))
+        return RewardShare::DUST;
+    return RewardShare::PAY;
+}
+
+static void SetRewardStatus(const uint256& hash, int nStatus)
+{
+    auto reward = mapRewardSnapshots.find(hash);
+    if (reward == mapRewardSnapshots.end() || reward->second.nStatus == nStatus)
+        return;
+    reward->second.nStatus = nStatus;
+    pDistributeSnapshotDb->OverrideDistributeSnapshot(hash, reward->second);
+}
+
+/**
+ * CheckRewardDistributions runs while a block is connecting: the mempool has
+ * already dropped its transactions and the wallet hears of the block later, so
+ * the wallet alone can't tell that a transaction just confirmed. Its unspent
+ * outputs can. If every output is already spent, as it may be in the same block,
+ * the wallet answers when the next block connects.
+ */
+static bool IsRewardTransactionConfirmed(const CWalletTx* p_walletTx, const uint256& txid)
+{
+    if (p_walletTx && p_walletTx->GetDepthInMainChain() > 0)
+        return true;
+
+    // A batch has its payments, plus the RVN and asset change
+    const uint32_t nOutputs = p_walletTx ? p_walletTx->tx->vout.size() : MAX_PAYMENTS_PER_TRANSACTION + 2;
+    for (uint32_t n = 0; n < nOutputs; n++) {
+        if (pcoinsTip->HaveCoin(COutPoint(txid, n)))
+            return true;
+    }
+    return false;
+}
+
+bool GetRewardSkippedShares(const CRewardSnapshot& p_rewardSnapshot, std::vector<OwnerAndAmount>& p_dust, std::vector<OwnerAndAmount>& p_withheld)
+{
+    AssertLockHeld(cs_main);
+    CAssetSnapshotDBEntry snapshotEntry;
+    std::vector<OwnerAndAmount> shares;
+    if (!pAssetSnapshotDb->RetrieveOwnershipSnapshot(p_rewardSnapshot.strOwnershipAsset, p_rewardSnapshot.nHeight, snapshotEntry) ||
+        !GenerateDistributionList(p_rewardSnapshot, shares))
+        return false;
+
+    for (const OwnerAndAmount& share : shares) {
+        CScript script;
+        std::string strDestination;
+        const RewardShare result = GetRewardShare(p_rewardSnapshot, snapshotEntry, share, script, strDestination);
+        if (result == RewardShare::DUST)
+            p_dust.push_back(share);
+        else if (result == RewardShare::WITHHELD)
+            p_withheld.push_back(share);
+    }
+    return true;
+}
+
 void DistributeRewardSnapshot(CWallet * p_wallet, const CRewardSnapshot& p_rewardSnapshot)
 {
     if (p_wallet->IsLocked()) {
@@ -235,122 +361,93 @@ void DistributeRewardSnapshot(CWallet * p_wallet, const CRewardSnapshot& p_rewar
         return;
     }
 
+    const uint256 rewardHash = p_rewardSnapshot.GetHash();
+
     //  Generate payment transactions and store in the payments DB
     std::vector<OwnerAndAmount> paymentDetails;
     if (!GenerateDistributionList(p_rewardSnapshot, paymentDetails)) {
         LogPrint(BCLog::REWARDS, "Failed to generate payment details!\n");
+        SetRewardStatus(rewardHash, CRewardSnapshot::REWARD_ERROR);
         return;
     }
 
     size_t nNumberOfTransactions = CountRewardBatches(paymentDetails.size());
-    CRewardSnapshot copyRewardSnapshot = p_rewardSnapshot;
+    bool fAnyPayment = false;
+    bool fAllConfirmed = true;
     for (size_t i = 0; i < nNumberOfTransactions; i++) {
         uint256 txid;
-        if (pDistributeSnapshotDb->GetDistributeTransaction(p_rewardSnapshot.GetHash(), i, txid)) {
-            CTransactionRef txRef;
-            uint256 hashBlock;
-            auto walletTx = p_wallet->GetWalletTx(txid);
-            if (walletTx) {
-                int depth = walletTx->GetDepthInMainChain();
-                if (depth < 0) {
-                    LogPrint(BCLog::REWARDS, "Failed distribution: Tx conflict with another tx: %s: number of block back %d!\n", txid.GetHex(), depth);
-                    return;
-                } else if (depth == 0) {
-                    if (!walletTx->InMempool()) {
-                        LogPrint(BCLog::REWARDS, "Reward transaction %s is unconfirmed and absent from the mempool; refusing automatic retry\n", txid.GetHex());
-                        mapRewardSnapshots[p_rewardSnapshot.GetHash()].nStatus = CRewardSnapshot::STUCK_TX;
-                        pDistributeSnapshotDb->OverrideDistributeSnapshot(
-                            p_rewardSnapshot.GetHash(), mapRewardSnapshots.at(p_rewardSnapshot.GetHash()));
-                        return;
-                    }
-                    LogPrint(BCLog::REWARDS, "Reward transaction remains in the mempool: %s\n", txid.GetHex());
-                    return;
-                } else if (depth > 0) {
-                    LogPrint(BCLog::REWARDS, "Tx is in a block %s!\n", txid.GetHex());
-                    continue;
-                }
-            } else {
+        if (pDistributeSnapshotDb->GetDistributeTransaction(rewardHash, i, txid)) {
+            fAnyPayment = true;
+            const CWalletTx* walletTx = p_wallet->GetWalletTx(txid);
+            if (IsRewardTransactionConfirmed(walletTx, txid)) {
+                LogPrint(BCLog::REWARDS, "Tx is in a block %s!\n", txid.GetHex());
+                continue;
+            }
+            // A batch with a recorded transaction is never built again, so whichever
+            // of these it is, later blocks look at it again and nothing pays twice.
+            if (!walletTx) {
                 LogPrint(BCLog::REWARDS, "Reward batch %d has durable intent %s but no wallet transaction; refusing automatic retry\n",
                          i, txid.GetHex());
-                mapRewardSnapshots[p_rewardSnapshot.GetHash()].nStatus = CRewardSnapshot::STUCK_TX;
-                pDistributeSnapshotDb->OverrideDistributeSnapshot(
-                    p_rewardSnapshot.GetHash(), mapRewardSnapshots.at(p_rewardSnapshot.GetHash()));
+                SetRewardStatus(rewardHash, CRewardSnapshot::STUCK_TX);
                 return;
             }
-        } else if (pDistributeSnapshotDb->ContainsDistributeTransaction(p_rewardSnapshot.GetHash(), i)) {
+            int depth = walletTx->GetDepthInMainChain();
+            if (depth < 0) {
+                LogPrint(BCLog::REWARDS, "Failed distribution: Tx conflict with another tx: %s: number of block back %d!\n", txid.GetHex(), depth);
+                SetRewardStatus(rewardHash, CRewardSnapshot::STUCK_TX);
+                return;
+            }
+            if (!walletTx->InMempool()) {
+                LogPrint(BCLog::REWARDS, "Reward transaction %s is unconfirmed and absent from the mempool; refusing automatic retry\n", txid.GetHex());
+                SetRewardStatus(rewardHash, CRewardSnapshot::STUCK_TX);
+                return;
+            }
+            LogPrint(BCLog::REWARDS, "Reward transaction remains in the mempool: %s\n", txid.GetHex());
+            // A batch waiting for funds keeps saying so while the one before it confirms
+            const int nStatus = mapRewardSnapshots[rewardHash].nStatus;
+            if (nStatus == CRewardSnapshot::STUCK_TX || nStatus == CRewardSnapshot::COMPLETE)
+                SetRewardStatus(rewardHash, CRewardSnapshot::PROCESSING);
+            return;
+        } else if (pDistributeSnapshotDb->ContainsDistributeTransaction(rewardHash, i)) {
             LogPrint(BCLog::REWARDS, "Reward batch %d has an unreadable durable intent; refusing automatic retry\n", i);
-            mapRewardSnapshots[p_rewardSnapshot.GetHash()].nStatus = CRewardSnapshot::STUCK_TX;
-            pDistributeSnapshotDb->OverrideDistributeSnapshot(
-                p_rewardSnapshot.GetHash(), mapRewardSnapshots.at(p_rewardSnapshot.GetHash()));
+            SetRewardStatus(rewardHash, CRewardSnapshot::STUCK_TX);
             return;
         } else {
             LogPrint(BCLog::REWARDS, "Didn't find transaction in database creating new transaction: %s %s %d %d\n", p_rewardSnapshot.strOwnershipAsset, p_rewardSnapshot.strDistributionAsset, p_rewardSnapshot.nDistributionAmount, i);
             // Create a new transaction and database it
             int start = i * MAX_PAYMENTS_PER_TRANSACTION;
+
+            bool fBatchHasPayment = false;
+            for (int n = start; n < (int)paymentDetails.size() && n < start + MAX_PAYMENTS_PER_TRANSACTION && !fBatchHasPayment; n++) {
+                CScript script;
+                std::string strDestination;
+                fBatchHasPayment = GetRewardShare(p_rewardSnapshot, snapshotEntry, paymentDetails[n], script, strDestination) == RewardShare::PAY;
+            }
+            if (!fBatchHasPayment)
+                continue;
+
             uint256 retTxid;
             std::string change = "";
-            if (!BuildTransaction(p_wallet, p_rewardSnapshot, paymentDetails, start, i, change, retTxid)) {
+            if (!BuildTransaction(p_wallet, p_rewardSnapshot, snapshotEntry, paymentDetails, start, i, change, retTxid)) {
                 LogPrint(BCLog::REWARDS, "Failed to build Tx: distribute: %s, amount: %d\n", p_rewardSnapshot.strDistributionAsset, p_rewardSnapshot.nDistributionAmount);
                 return;
             }
+            fAnyPayment = true;
+            fAllConfirmed = false;
         }
     }
-}
 
-/**
- * Holders whose assets sit in PQ-only outputs are recorded in the snapshot
- * under their assetID: the P2PKH encoding of Hash160(program), which no key
- * can spend. Paying that address burns the payout. Recover each holder's
- * witness-v2 program from the UTXO set (their PQ-only asset outputs carry it,
- * and so do their native witness-v2 anchor coins) so payouts can go to the
- * holder's PQ address (RVN) or PQ-only asset descriptor (assets).
- * Addresses not found here keep the legacy P2PKH payout.
- */
-struct PQHolder {
-    int nVersion;     //!< 2 PQ key, 3 PQ script, 4 P2AH
-    uint256 program;
-};
-
-static std::map<CKeyID, PQHolder> CollectPQHolderPrograms()
-{
-    std::map<CKeyID, PQHolder> programs;
-    FlushStateToDisk();
-    std::unique_ptr<CCoinsViewCursor> pcursor(pcoinsdbview->Cursor());
-    while (pcursor->Valid()) {
-        COutPoint key;
-        Coin coin;
-        if (pcursor->GetKey(key) && pcursor->GetValue(coin)) {
-            const CScript& script = coin.out.scriptPubKey;
-            uint256 program;
-            int nVersion = 0;
-            if (IsPQOnlyAssetScript(script, program) && GetPQAssetProgramVersion(script, program, nVersion)) {
-                // OP_1 OP_x <20-byte assetID> OP_DROP OP_DROP ...
-                programs[CKeyID(uint160(std::vector<unsigned char>(script.begin() + 3, script.begin() + 23)))] = {nVersion, program};
-            } else {
-                CTxDestination dest;
-                if (ExtractDestination(script, dest)) {
-                    if (const WitnessV2PQDestination* pq = boost::get<WitnessV2PQDestination>(&dest))
-                        programs[CKeyID(Hash160(pq->witnessProgram.begin(), pq->witnessProgram.end()))] = {2, pq->witnessProgram};
-                }
-            }
-        }
-        pcursor->Next();
-    }
-    return programs;
-}
-
-//! The native output that pays a holder RVN: paying a script or P2AH hash as a PQ key would burn it.
-static CTxDestination NativeDestinationOfHolder(const PQHolder& holder)
-{
-    if (holder.nVersion == 3)
-        return WitnessV3PQScriptDestination(holder.program);
-    if (holder.nVersion == 4)
-        return CAssetAuthID(holder.program);
-    return WitnessV2PQDestination(holder.program);
+    if (!fAnyPayment)
+        SetRewardStatus(rewardHash, CRewardSnapshot::NO_RECIPIENTS);
+    else if (fAllConfirmed)
+        SetRewardStatus(rewardHash, CRewardSnapshot::COMPLETE);
+    else
+        SetRewardStatus(rewardHash, CRewardSnapshot::PROCESSING);
 }
 
 bool BuildTransaction(
         CWallet * const p_walletPtr, const CRewardSnapshot& p_rewardSnapshot,
+        const CAssetSnapshotDBEntry& p_snapshotEntry,
         const std::vector<OwnerAndAmount> & p_pendingPayments,const int& start,
         const int& batchNumber,
         std::string& change_address, uint256& retTxid)
@@ -400,8 +497,6 @@ bool BuildTransaction(
 
 
     //  Handle payouts using RVN differently from those using an asset
-    const std::map<CKeyID, PQHolder> pqPrograms = CollectPQHolderPrograms();
-
     if (p_rewardSnapshot.strDistributionAsset == "RVN") {
         // Check amount
         CAmount curBalance = p_walletPtr->GetBalance();
@@ -417,17 +512,13 @@ bool BuildTransaction(
 
         //  This should (due to external logic) only include pending payments
         for (int i = start; i < (int)p_pendingPayments.size() && i < stop; i++) {
+            // Paid at the form the holder had at the snapshot, or skipped
+            CScript scriptPubKey;
+            std::string strDestination;
+            if (GetRewardShare(p_rewardSnapshot, p_snapshotEntry, p_pendingPayments[i], scriptPubKey, strDestination) != RewardShare::PAY)
+                continue;
             expectedCount++;
 
-            // Parse Raven address (already validated during ownership snapshot creation).
-            // A PQ-only holder's assetID has no key: pay its witness-v2 program instead.
-            CTxDestination dest = DecodeDestination(p_pendingPayments[i].address);
-            if (const CKeyID* keyID = boost::get<CKeyID>(&dest)) {
-                auto it = pqPrograms.find(*keyID);
-                if (it != pqPrograms.end())
-                    dest = NativeDestinationOfHolder(it->second);
-            }
-            CScript scriptPubKey = GetScriptForDestination(dest);
             CRecipient recipient = {scriptPubKey, p_pendingPayments[i].amount, false};
             vDestinations.emplace_back(recipient);
 
@@ -478,16 +569,13 @@ bool BuildTransaction(
 
         //  This should (due to external logic) only include pending payments
         for (int i = start; i < (int)p_pendingPayments.size() && i < stop; i++) {
+            // A protected holder must receive assets at its descriptor
+            CScript scriptPubKey;
+            std::string strDestination;
+            if (GetRewardShare(p_rewardSnapshot, p_snapshotEntry, p_pendingPayments[i], scriptPubKey, strDestination) != RewardShare::PAY)
+                continue;
             expectedCount++;
 
-            // A PQ-only holder must receive assets at its PQ-only descriptor.
-            std::string strDestination = p_pendingPayments[i].address;
-            CTxDestination holderDest = DecodeDestination(strDestination);
-            if (const CKeyID* keyID = boost::get<CKeyID>(&holderDest)) {
-                auto it = pqPrograms.find(*keyID);
-                if (it != pqPrograms.end())
-                    strDestination = EncodeProtectedAssetDestination(it->second.nVersion, it->second.program);
-            }
             vDestinations.emplace_back(std::make_pair(
                     CAssetTransfer(p_rewardSnapshot.strDistributionAsset, p_pendingPayments[i].amount, DecodeAssetData(""), 0), strDestination));
 
@@ -526,8 +614,9 @@ void CheckRewardDistributions()
 {
     AssertLockHeld(cs_main);
     for (const auto& item : mapRewardSnapshots) {
-        if (item.second.nStatus == CRewardSnapshot::STUCK_TX ||
-            item.second.nStatus == CRewardSnapshot::INVALIDATED_SNAPSHOT)
+        // Any other status can still change: a stuck transaction can confirm, and a
+        // paid snapshot can be reorganized away.
+        if (item.second.nStatus == CRewardSnapshot::INVALIDATED_SNAPSHOT)
             continue;
         const auto owner = mapRewardWalletBindings.find(item.first);
         if (owner == mapRewardWalletBindings.end()) {

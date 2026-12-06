@@ -63,6 +63,8 @@ make -j$(nproc)
 
 ### 5.0.0 candidate status
 
+**Development status and known bugs:** [doc/RIP-0025-5.0.0-status.md](doc/RIP-0025-5.0.0-status.md). This branch is work in progress: don't use it on mainnet.
+
 This branch proposes a Core 5.0.0 candidate based on Core 4.8.0. Official
 release qualification and the bit-12 rollout decision are still pending. The
 native-RVN witness-v2 implementation

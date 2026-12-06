@@ -18,6 +18,7 @@
 #include <list>
 
 
+class CAssetSnapshotDBEntry;
 class CRewardSnapshot;
 class CWallet;
 class CRewardSnapshot;
@@ -99,7 +100,8 @@ public:
         NETWORK_ERROR = 7,
         FAILED_CREATE_TRANSACTION = 8,
         FAILED_COMMIT_TRANSACTION = 9,
-        INVALIDATED_SNAPSHOT = 10
+        INVALIDATED_SNAPSHOT = 10,
+        NO_RECIPIENTS = 11              // Every holder is excluded, burned or skipped: nothing to send
     };
 
     std::string strOwnershipAsset;
@@ -186,9 +188,13 @@ enum {
     FAILED_
 };
 
+/** Read an exclusion list into the holder IDs a snapshot lists. Every entry has to be understood. */
+bool ParseRewardExceptions(const std::string& p_strExceptions, std::set<std::string>& p_holderIDs, std::string& p_strError);
 bool GenerateDistributionList(const CRewardSnapshot& p_rewardSnapshot, std::vector<OwnerAndAmount>& vecDistributionList);
 #ifdef ENABLE_WALLET
 bool AddDistributeRewardSnapshot(CWallet* p_wallet, CRewardSnapshot& p_rewardSnapshot);
+/** The shares this distribution doesn't send: under the dust limit, or to a holder with no proven destination. */
+bool GetRewardSkippedShares(const CRewardSnapshot& p_rewardSnapshot, std::vector<OwnerAndAmount>& p_dust, std::vector<OwnerAndAmount>& p_withheld);
 #endif
 
 #ifdef ENABLE_WALLET
@@ -196,6 +202,7 @@ void DistributeRewardSnapshot(CWallet * p_wallet, const CRewardSnapshot& p_rewar
 
 bool BuildTransaction(
         CWallet * const p_walletPtr, const CRewardSnapshot& p_rewardSnapshot,
+        const CAssetSnapshotDBEntry& p_snapshotEntry,
         const std::vector<OwnerAndAmount> & p_pendingPayments, const int& start,
         const int& batchNumber,
         std::string& change_address, uint256& retTxid);

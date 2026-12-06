@@ -122,6 +122,7 @@ BASE_SCRIPTS= [
     'feature_pq_script.py',
     'feature_p2ah_chains.py',
     'feature_rip25_attacks.py',
+    'feature_rewards_rip25.py',
     'feature_messaging.py',
     'wallet_messaging_multiwallet.py',
     'feature_assets_reorg.py',

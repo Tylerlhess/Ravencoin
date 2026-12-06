@@ -142,8 +142,9 @@ exception-address string with `getdistributestatus`. The exact exception
 string is part of the request identity. `-debug=rewards` provides startup
 and retry diagnostics.
 
-Status 6 means a payout transaction is uncertain; status 10 means the
-snapshot changed. Neither status resumes automatically. Requests created
+Status 6 means a payout transaction is neither confirmed nor in the mempool.
+It clears by itself if that transaction confirms, and the batch is never built
+again. Status 10 means the snapshot changed, and does not resume. Requests created
 before wallet binding also cannot be assigned to a wallet or retried
 automatically. For any of these cases, preserve the wallet and reward
 database, compare `getblockhash` and `getsnapshot` with the original
@@ -155,8 +156,8 @@ nonpayment. Arrange a manually reconciled payout only after establishing
 what remains owed. Do not edit or erase reward database records to force
 a retry.
 
-The numeric status alone does not prove that a reward was paid or unpaid:
-successful batches can leave the original status unchanged. Reward RPCs do
+Status 2 means every payout transaction confirmed. Before that, the numeric
+status alone does not prove that a reward was paid or unpaid. Reward RPCs do
 not list distribution records or expose stored batch transaction IDs, and
 the same request parameters cannot be submitted again as a duplicate.
 Retain the originating wallet, logs, and request details for reconciliation.
@@ -226,6 +227,26 @@ scripts or P2AH preimages, and the coins can't be spent without them.
 
 Mineable schedules now record their fund's holder form. Nodes that already hold
 schedules, such as testnet nodes, must restart with `-reindex`.
+
+## Reward distributions and PQ holders
+
+A snapshot now records the form each holder's coins of the asset had at the
+snapshot height, so a PQ key, PQ script or P2AH holder is paid at its real
+destination even after moving everything. An ID shown with two different forms,
+or with no coin at all, has no provable destination. Its share is withheld, not
+sent to the P2PKH encoding of its holder ID, and stays with the distributor. The
+format of the `rewards/assetsnapshot` database changed: a snapshot taken by an
+earlier version can no longer be read, so pay out from a new snapshot.
+
+A share under the dust limit no longer stops the payout. It isn't sent and
+stays with the distributor. `getdistributestatus` lists both kinds under
+`Skipped Dust` and `Withheld`. A status of 2 says that what could be sent
+confirmed, so check these lists to know what remains owed. Status 11 means there
+was nobody to pay.
+
+`distributereward` trims each entry of `exception_addresses` and accepts a
+holder ID, a PQ key or PQ script address, a descriptor or a P2AH address. An
+entry it can't read is now an error, and no distribution is created.
 
 ## Other changes
 
