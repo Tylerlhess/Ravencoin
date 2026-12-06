@@ -461,6 +461,67 @@ bool DecodePQOnlyAssetDestination(const std::string& descriptor, CKeyID& assetID
     return assetID == CKeyID(Hash160(pqProgram.begin(), pqProgram.end()));
 }
 
+bool DecodeProtectedAssetDestination(const std::string& str, CKeyID& assetID, uint256& program, int& nVersion)
+{
+    // A bare P2AH address: the P2AH itself is the holder
+    const CTxDestination bare = DecodeDestination(str);
+    if (const CAssetAuthID* auth = boost::get<CAssetAuthID>(&bare)) {
+        if (EncodeDestination(*auth) != str)
+            return false;
+        program = *auth;
+        assetID = CKeyID(Hash160(program.begin(), program.end()));
+        nVersion = 4;
+        return true;
+    }
+
+    const size_t separator = str.find('|');
+    if (separator == std::string::npos || separator == 0 || separator + 1 == str.size() ||
+        str.find('|', separator + 1) != std::string::npos)
+        return false;
+    const std::string classicalAddress = str.substr(0, separator);
+    const std::string holderAddress = str.substr(separator + 1);
+    const CTxDestination classicalDestination = DecodeDestination(classicalAddress);
+    const CTxDestination holderDestination = DecodeDestination(holderAddress);
+    const CKeyID* classical = boost::get<CKeyID>(&classicalDestination);
+    if (!classical || EncodeDestination(*classical) != classicalAddress ||
+        EncodeDestination(holderDestination) != holderAddress)
+        return false;
+    if (const WitnessV2PQDestination* key = boost::get<WitnessV2PQDestination>(&holderDestination)) {
+        program = key->witnessProgram;
+        nVersion = 2;
+    } else if (const WitnessV3PQScriptDestination* script = boost::get<WitnessV3PQScriptDestination>(&holderDestination)) {
+        program = script->scriptHash;
+        nVersion = 3;
+    } else {
+        return false;
+    }
+    if (*classical != CKeyID(Hash160(program.begin(), program.end())))
+        return false;
+    assetID = *classical;
+    return true;
+}
+
+bool DecodeProtectedAssetDestination(const std::string& str, CKeyID& assetID, uint256& program)
+{
+    int nVersion = 0;
+    return DecodeProtectedAssetDestination(str, assetID, program, nVersion);
+}
+
+std::string EncodeProtectedAssetDestination(int nVersion, const uint256& program)
+{
+    if (nVersion == 4)
+        return EncodeDestination(CAssetAuthID(program));
+    const std::string classicalAddress = EncodeDestination(CKeyID(Hash160(program.begin(), program.end())));
+    std::string holder;
+    if (nVersion == 2)
+        holder = EncodeDestination(WitnessV2PQDestination(program));
+    else if (nVersion == 3)
+        holder = EncodeDestination(WitnessV3PQScriptDestination(program));
+    if (classicalAddress.empty() || holder.empty())
+        return std::string();
+    return classicalAddress + "|" + holder;
+}
+
 bool IsValidDestinationString(const std::string& str, const CChainParams& params)
 {
     // Check bech32m first

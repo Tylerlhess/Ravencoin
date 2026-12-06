@@ -13,6 +13,7 @@
 #include "script/script.h"
 #include "script/standard.h"
 #include "script/sign.h"
+#include "crypto/sha256.h"
 #include "validation.h"
 
 
@@ -150,6 +151,38 @@ isminetype IsMine(const CKeyStore &keystore, const CScript& scriptPubKey, bool& 
             break;
         }
 
+        case TX_WITNESS_V3_PQ_SCRIPTHASH: {
+            // RIP-25 witness v3: spendable when the wallet holds the witness script
+            // and every key it names. Partly owned scripts are only watched, and so
+            // are timelocked ones: coin selection cannot satisfy their lock, and one
+            // selected coin would fail signing for the whole transaction.
+            if (vSolutions[0].size() == 32) {
+                uint256 scriptHash;
+                memcpy(scriptHash.begin(), vSolutions[0].data(), 32);
+                CScript witnessScript;
+                int nRequired = 0;
+                bool fSingle = false;
+                bool fTimelocked = false;
+                std::vector<valtype> keys;
+                if (keystore.GetWitnessV3Script(scriptHash, witnessScript) &&
+                    ParsePQScriptTemplate(witnessScript, nRequired, keys, fSingle, &fTimelocked) &&
+                    !fTimelocked) {
+                    bool fAll = true;
+                    for (const valtype& key : keys) {
+                        uint256 program;
+                        CSHA256().Write(key.data(), key.size()).Finalize(program.begin());
+                        if (!keystore.HavePQKey(program)) {
+                            fAll = false;
+                            break;
+                        }
+                    }
+                    if (fAll)
+                        return ISMINE_SPENDABLE;
+                }
+            }
+            break;
+        }
+
         case TX_WITNESS_V2_PQ_KEYHASH: {
             // RIP-25: PQ witness v2: check if we have the ML-DSA key for this witness program
             if (vSolutions[0].size() == 32) {
@@ -185,10 +218,10 @@ isminetype IsMine(const CKeyStore &keystore, const CScript& scriptPubKey, bool& 
             if (!AreAssetsDeployed())
                 return ISMINE_NO;
             uint256 program;
-            if (IsPQOnlyAssetScript(scriptPubKey, program))
-                break;
             if (IsWatchedAssetAuthOutput(keystore, scriptPubKey, vSolutions[0]))
                 return ISMINE_WATCH_SOLVABLE;
+            if (IsPQOnlyAssetScript(scriptPubKey, program))
+                break;
             keyID = CKeyID(uint160(vSolutions[0]));
             if (sigversion != SIGVERSION_BASE) {
                 CPubKey pubkey;
@@ -207,10 +240,10 @@ isminetype IsMine(const CKeyStore &keystore, const CScript& scriptPubKey, bool& 
             if (!AreAssetsDeployed())
                 return ISMINE_NO;
             uint256 program;
-            if (IsPQOnlyAssetScript(scriptPubKey, program))
-                break;
             if (IsWatchedAssetAuthOutput(keystore, scriptPubKey, vSolutions[0]))
                 return ISMINE_WATCH_SOLVABLE;
+            if (IsPQOnlyAssetScript(scriptPubKey, program))
+                break;
             keyID = CKeyID(uint160(vSolutions[0]));
             if (sigversion != SIGVERSION_BASE) {
                 CPubKey pubkey;
@@ -228,10 +261,10 @@ isminetype IsMine(const CKeyStore &keystore, const CScript& scriptPubKey, bool& 
             if (!AreAssetsDeployed())
                 return ISMINE_NO;
             uint256 program;
-            if (IsPQOnlyAssetScript(scriptPubKey, program))
-                break;
             if (IsWatchedAssetAuthOutput(keystore, scriptPubKey, vSolutions[0]))
                 return ISMINE_WATCH_SOLVABLE;
+            if (IsPQOnlyAssetScript(scriptPubKey, program))
+                break;
             keyID = CKeyID(uint160(vSolutions[0]));
             if (sigversion != SIGVERSION_BASE) {
                 CPubKey pubkey;

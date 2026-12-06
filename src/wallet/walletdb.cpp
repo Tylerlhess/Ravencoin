@@ -295,6 +295,12 @@ bool CWalletDB::WriteAssetAuthPreimage(const uint256& hash, const std::vector<un
     return WriteIC(std::make_pair(std::string("assetauthpre2"), hash), vchPreimage, false);
 }
 
+bool CWalletDB::WriteWitnessV3Script(const uint256& hash, const CScript& witnessScript)
+{
+    // RIP-25 witness v3 script, keyed by SHA256(script) (the v3 program)
+    return WriteIC(std::make_pair(std::string("pqscript"), hash), witnessScript, false);
+}
+
 bool CWalletDB::WriteWatchOnly(const CScript &dest, const CKeyMetadata& keyMeta)
 {
     if (!WriteIC(std::make_pair(std::string("watchmeta"), dest), keyMeta)) {
@@ -789,6 +795,18 @@ bool ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
             if (!pwallet->LoadCScript(script))
             {
                 strErr = "Error reading wallet database: LoadCScript failed";
+                return false;
+            }
+        }
+        else if (strType == "pqscript")
+        {
+            uint256 hash;
+            ssKey >> hash;
+            CScript witnessScript;
+            ssValue >> witnessScript;
+            if (!pwallet->LoadWitnessV3Script(witnessScript))
+            {
+                strErr = "Error reading wallet database: LoadWitnessV3Script failed";
                 return false;
             }
         }

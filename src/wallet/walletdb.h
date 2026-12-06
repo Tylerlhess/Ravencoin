@@ -306,6 +306,7 @@ public:
     bool WriteCScript(const uint160& hash, const CScript& redeemScript);
 
     bool WriteAssetAuthPreimage(const uint256& hash, const std::vector<unsigned char>& vchPreimage);
+    bool WriteWitnessV3Script(const uint256& hash, const CScript& witnessScript);
 
     bool WriteWatchOnly(const CScript &script, const CKeyMetadata &keymeta);
     bool EraseWatchOnly(const CScript &script);

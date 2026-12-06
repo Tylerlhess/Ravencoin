@@ -91,4 +91,8 @@ SignatureData CombineSignatures(const CScript& scriptPubKey, const BaseSignature
 SignatureData DataFromTransaction(const CMutableTransaction& tx, unsigned int nIn);
 void UpdateTransaction(CMutableTransaction& tx, unsigned int nIn, const SignatureData& data);
 
+/** RIP-25 v3: recognize the single-key and m-of-n ML-DSA templates (optionally timelocked). */
+//! pfTimelocked, when given, reports a CLTV or CSV prefix: such outputs cannot be spent by ordinary coin selection.
+bool ParsePQScriptTemplate(const CScript& script, int& nRequired, std::vector<std::vector<unsigned char>>& keys, bool& fSingle, bool* pfTimelocked = nullptr);
+
 #endif // RAVEN_SCRIPT_SIGN_H

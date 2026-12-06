@@ -14,6 +14,8 @@
 #include "policy/policy.h"
 #include "rpc/safemode.h"
 #include "rpc/server.h"
+#include "hash.h"
+#include "crypto/sha256.h"
 #include "script/script.h"
 #include "script/standard.h"
 #include "script/sign.h"
@@ -485,6 +487,8 @@ UniValue addassetauthaddress(const JSONRPCRequest& request)
     return PreimageToUniValue(preimage);
 }
 
+static bool P2AHHolderOfScript(const CScript& scriptPubKey, CAssetAuthID& idOut);
+
 UniValue listassetauthutxos(const JSONRPCRequest& request)
 {
     CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
@@ -544,12 +548,8 @@ UniValue listassetauthutxos(const JSONRPCRequest& request)
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
             const CTxOut& txout = wtx.tx->vout[i];
 
-            CTxDestination outDest;
-            if (!ExtractDestination(txout.scriptPubKey, outDest))
-                continue;
-
-            const CAssetAuthID* outID = boost::get<CAssetAuthID>(&outDest);
-            if (!outID || *outID != *assetAuthID)
+            CAssetAuthID holder;
+            if (!P2AHHolderOfScript(txout.scriptPubKey, holder) || holder != *assetAuthID)
                 continue;
 
             if (pwallet->IsSpent(entry.first, i))
@@ -626,6 +626,41 @@ struct ResolveCtx {
     const std::map<uint256, COutput>& pqAnchors;
 };
 
+/** RIP-25: the P2AH that holds this output, for native witness-v4 P2AH outputs
+ *  and for assets held by a P2AH (OP_1 OP_4 protected form). */
+static bool P2AHHolderOfScript(const CScript& scriptPubKey, CAssetAuthID& idOut)
+{
+    if (!scriptPubKey.IsPayToAssetAuthHash() && !scriptPubKey.IsP2AHHeldAssetScript())
+        return false;
+    uint256 hash;
+    if (!AssetAuthHashFromScript(scriptPubKey, hash))
+        return false;
+    idOut = CAssetAuthID(hash);
+    return true;
+}
+
+/** Protected asset output for a holder: version 2 (PQ key), 3 (PQ script) or 4 (P2AH). */
+static CScript BuildHeldAssetScript(const std::string& assetName, CAmount amount, int nVersion, const uint256& program,
+                                    const std::string& message = "", int64_t expire = 0)
+{
+    CScript legacy = GetScriptForDestination(CKeyID(Hash160(program.begin(), program.end())));
+    CAssetTransfer(assetName, amount, message, expire).ConstructTransaction(legacy);
+    CScript out;
+    if (!BuildPQOnlyAssetScript(legacy, program, out, nVersion))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Cannot build a protected asset output");
+    return out;
+}
+
+/** Witness-program destination of a protected holder, for RVN outputs. */
+static CTxDestination HolderDestination(int nVersion, const uint256& program)
+{
+    if (nVersion == 2)
+        return WitnessV2PQDestination(program);
+    if (nVersion == 3)
+        return WitnessV3PQScriptDestination(program);
+    return CAssetAuthID(program);
+}
+
 /** One candidate P2AH holding of an owner asset */
 struct P2AHOwnerCandidate {
     COutPoint outpoint;
@@ -660,12 +695,11 @@ static std::vector<P2AHOwnerCandidate> CollectP2AHOwnerCandidates(CWallet* pwall
             if (!IsAssetNameAnOwner(strName) || strName != ownerName)
                 continue;
 
-            CTxDestination outDest;
-            if (!ExtractDestination(txout.scriptPubKey, outDest))
+            CAssetAuthID heldBy;
+            if (!txout.scriptPubKey.IsP2AHHeldAssetScript() || !P2AHHolderOfScript(txout.scriptPubKey, heldBy))
                 continue;
-            const CAssetAuthID* outID = boost::get<CAssetAuthID>(&outDest);
-            if (!outID)
-                continue;
+            const CAssetAuthID* outID = &heldBy;
+            const CTxDestination outDest = heldBy;
 
             std::vector<unsigned char> vchPreimage;
             if (!pwallet->GetAssetAuthPreimage(*outID, vchPreimage))
@@ -759,7 +793,8 @@ static bool TrySatisfyName(ResolveCtx& ctx, const std::string& ownerName,
             if (++ctx.steps > MAX_ASSET_AUTH_RESOLVE_STEPS)
                 return false;
             // Tokens held at P2AH outputs are handled by the chained branch.
-            if (out.tx->tx->vout[out.i].scriptPubKey.IsAssetAuthScript())
+            if (out.tx->tx->vout[out.i].scriptPubKey.IsAssetAuthScript() ||
+                out.tx->tx->vout[out.i].scriptPubKey.IsP2AHHeldAssetScript())
                 continue;
             // Only signature-spendable coins can serve as roots.
             if (!out.fSpendable)
@@ -924,11 +959,16 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     }
 
     // ---- Parse change address ----
-    CTxDestination changeDest = fromDest; // default: change goes back to the P2AH address
+    // Default: RVN and asset change go back to the P2AH. A change address may be
+    // a P2AH address or a protected asset destination ("assetID|PQ address").
+    CTxDestination changeDest = fromDest;
+    int nChangeVersion = 4;
+    uint256 changeProgram = *assetAuthID;
     if (request.params.size() > 3 && !request.params[3].isNull() && !request.params[3].get_str().empty()) {
-        changeDest = DecodeDestination(request.params[3].get_str());
-        if (!IsValidDestination(changeDest))
-            throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid change address: ") + request.params[3].get_str());
+        CKeyID changeAssetID;
+        if (!DecodeProtectedAssetDestination(request.params[3].get_str(), changeAssetID, changeProgram, nChangeVersion))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid change address (need a P2AH or protected asset destination): ") + request.params[3].get_str());
+        changeDest = HolderDestination(nChangeVersion, changeProgram);
     }
 
     // ---- Parse outputs ----
@@ -939,6 +979,13 @@ UniValue spendassetauth(const JSONRPCRequest& request)
 
     for (const std::string& name_ : outputs.getKeys()) {
         CTxDestination destination = DecodeDestination(name_);
+        CKeyID recipientAssetID;
+        uint256 recipientProgram;
+        int nRecipientVersion = 0;
+        const bool fProtectedRecipient =
+            DecodeProtectedAssetDestination(name_, recipientAssetID, recipientProgram, nRecipientVersion);
+        if (!IsValidDestination(destination) && fProtectedRecipient)
+            destination = HolderDestination(nRecipientVersion, recipientProgram);
         if (!IsValidDestination(destination))
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + name_);
 
@@ -962,10 +1009,12 @@ UniValue spendassetauth(const JSONRPCRequest& request)
                 if (nAssetAmount <= 0)
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Asset amount must be positive");
 
-                CScript assetScript = scriptPubKey;
-                CAssetTransfer assetTransfer(assetName, nAssetAmount);
-                assetTransfer.ConstructTransaction(assetScript);
-                vDestOuts.push_back(CTxOut(0, assetScript));
+                // Assets go to a protected holder: a PQ key or PQ script
+                // descriptor, or a P2AH address.
+                if (!fProtectedRecipient)
+                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+                        "Asset outputs need a P2AH address or a protected asset destination (assetID|PQ address): " + name_);
+                vDestOuts.push_back(CTxOut(0, BuildHeldAssetScript(assetName, nAssetAmount, nRecipientVersion, recipientProgram)));
 
                 mapAssetsOut[assetName] += nAssetAmount;
             }
@@ -994,7 +1043,7 @@ UniValue spendassetauth(const JSONRPCRequest& request)
             int version;
             std::vector<unsigned char> program;
             if (txout.nValue > 0 && txout.scriptPubKey.IsWitnessProgram(version, program) &&
-                version == 2 && program.size() == 32)
+                (version == 2 || version == 3) && program.size() == 32)
                 pqAnchors.emplace(uint256(program), output);
         }
     }
@@ -1027,11 +1076,8 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
             const CTxOut& txout = wtx.tx->vout[i];
 
-            CTxDestination outDest;
-            if (!ExtractDestination(txout.scriptPubKey, outDest))
-                continue;
-            const CAssetAuthID* outID = boost::get<CAssetAuthID>(&outDest);
-            if (!outID || *outID != *assetAuthID)
+            CAssetAuthID holder;
+            if (!P2AHHolderOfScript(txout.scriptPubKey, holder) || holder != *assetAuthID)
                 continue;
             if (pwallet->IsSpent(entry.first, i))
                 continue;
@@ -1174,18 +1220,13 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     for (const auto& keyIn : vKeyAuthInputs) {
         if (pqAssetActivationHeight >= 0) {
             const CScript& inputScript = keyIn.output.tx->tx->vout[keyIn.output.i].scriptPubKey;
-            CTxDestination ownerDestination;
-            if (!ExtractDestination(inputScript, ownerDestination))
+            uint256 rootProgram;
+            int nRootVersion = 0;
+            if (!GetPQAssetProgramVersion(inputScript, rootProgram, nRootVersion) || (nRootVersion != 2 && nRootVersion != 3))
                 throw JSONRPCError(RPC_WALLET_ERROR, "Cannot decode protected owner destination");
-            CScript transferScript = GetScriptForDestination(ownerDestination);
-            CAssetTransfer(keyIn.assetName, OWNER_ASSET_AMOUNT).ConstructTransaction(transferScript);
-            CScript protectedScript;
-            if (!BuildPQOnlyAssetScript(transferScript, keyIn.pqProgram, protectedScript))
-                throw JSONRPCError(RPC_WALLET_ERROR, "Cannot build protected owner token return");
-            mtx.vout.emplace_back(0, protectedScript);
+            mtx.vout.emplace_back(0, BuildHeldAssetScript(keyIn.assetName, OWNER_ASSET_AMOUNT, nRootVersion, rootProgram));
             ownerAssetsMoved.push_back(keyIn.assetName);
-            ownerDestinations.push_back(EncodeDestination(ownerDestination) + "|" +
-                EncodeDestination(WitnessV2PQDestination(keyIn.pqProgram)));
+            ownerDestinations.push_back(EncodeProtectedAssetDestination(nRootVersion, rootProgram));
             continue;
         }
         CPubKey newKey;
@@ -1205,10 +1246,10 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         if (p2ahIn.assetReturned.empty())
             continue;
 
-        CScript ownerScript = GetScriptForDestination(p2ahIn.p2ahDest);
-        CAssetTransfer ownerTransfer(p2ahIn.assetReturned, OWNER_ASSET_AMOUNT);
-        ownerTransfer.ConstructTransaction(ownerScript);
-        mtx.vout.push_back(CTxOut(0, ownerScript));
+        const CAssetAuthID* parent = boost::get<CAssetAuthID>(&p2ahIn.p2ahDest);
+        if (!parent)
+            throw JSONRPCError(RPC_WALLET_ERROR, "Chained owner token has no P2AH holder");
+        mtx.vout.push_back(CTxOut(0, BuildHeldAssetScript(p2ahIn.assetReturned, OWNER_ASSET_AMOUNT, 4, *parent)));
 
         ownerAssetsMoved.push_back(p2ahIn.assetReturned);
         ownerDestinations.push_back(EncodeDestination(p2ahIn.p2ahDest));
@@ -1221,10 +1262,7 @@ UniValue spendassetauth(const JSONRPCRequest& request)
 
         CAmount nChange = assetIn.second - (mapAssetsOut.count(assetIn.first) ? mapAssetsOut.at(assetIn.first) : 0);
         if (nChange > 0) {
-            CScript changeScript = GetScriptForDestination(changeDest);
-            CAssetTransfer changeTransfer(assetIn.first, nChange);
-            changeTransfer.ConstructTransaction(changeScript);
-            mtx.vout.push_back(CTxOut(0, changeScript));
+            mtx.vout.push_back(CTxOut(0, BuildHeldAssetScript(assetIn.first, nChange, nChangeVersion, changeProgram)));
         }
     }
 

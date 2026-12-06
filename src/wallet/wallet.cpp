@@ -24,6 +24,7 @@
 #include "policy/rbf.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
+#include "crypto/mldsa.h"
 #include "script/script.h"
 #include "script/sign.h"
 #include "scheduler.h"
@@ -1026,6 +1027,42 @@ bool CWallet::AddAssetAuthPreimage(const std::vector<unsigned char>& vchPreimage
     uint256 hash;
     CSHA256().Write(vchPreimage.data(), vchPreimage.size()).Finalize(hash.begin());
     return CWalletDB(*dbw).WriteAssetAuthPreimage(hash, vchPreimage);
+}
+
+bool CWallet::AddWitnessV3Script(const CScript& witnessScript)
+{
+    if (!CCryptoKeyStore::AddWitnessV3Script(witnessScript))
+        return false;
+    uint256 hash;
+    CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(hash.begin());
+    return CWalletDB(*dbw).WriteWitnessV3Script(hash, witnessScript);
+}
+
+bool CWallet::DummySignPQScript(const CScript& scriptPubKey, int witnessVersion, const std::vector<unsigned char>& witnessProgram,
+                                CMutableTransaction& txNew, int nIn) const
+{
+    if (witnessVersion != 3 || witnessProgram.size() != 32)
+        return false;
+    CScript witnessScript;
+    int nRequired = 0;
+    bool fSingle = false;
+    std::vector<std::vector<unsigned char>> keys;
+    if (!GetWitnessV3Script(uint256(witnessProgram), witnessScript) ||
+        !ParsePQScriptTemplate(witnessScript, nRequired, keys, fSingle))
+        return false;
+    SignatureData dummy;
+    if (!fSingle)
+        dummy.scriptWitness.stack.push_back(std::vector<unsigned char>());
+    for (int i = 0; i < nRequired; ++i)
+        dummy.scriptWitness.stack.push_back(std::vector<unsigned char>(mldsa::SIGNATURE_BYTES + 1, 0));
+    dummy.scriptWitness.stack.push_back(std::vector<unsigned char>(witnessScript.begin(), witnessScript.end()));
+    UpdateTransaction(txNew, nIn, dummy);
+    return true;
+}
+
+bool CWallet::LoadWitnessV3Script(const CScript& witnessScript)
+{
+    return CCryptoKeyStore::AddWitnessV3Script(witnessScript);
 }
 
 bool CWallet::LoadAssetAuthPreimage(const std::vector<unsigned char>& vchPreimage)
@@ -2224,6 +2261,19 @@ isminetype CWallet::IsMine(const CTxOut& txout, const CBlockIndex* originBlock) 
         if (activationHeight < 0 ||
             (originBlock && originBlock->nHeight < activationHeight))
             return ISMINE_NO;
+        int nHolderVersion = 2;
+        GetPQAssetProgramVersion(txout.scriptPubKey, pqOnlyProgram, nHolderVersion);
+        if (nHolderVersion == 3) {
+            // Held at a PQ script: same standing as the matching v3 output, so a
+            // shared multisig or timelocked holding is tracked as watch-only.
+            const CScript holder = CScript() << OP_3 << ToByteVector(pqOnlyProgram);
+            return ::IsMine(*this, holder);
+        }
+        if (nHolderVersion == 4) {
+            // Held by a P2AH: tracked when the preimage is known; moved only via
+            // spendassetauth, never by signature-based coin selection.
+            return HaveAssetAuthPreimage(pqOnlyProgram) ? ISMINE_WATCH_SOLVABLE : ISMINE_NO;
+        }
         return HavePQKey(pqOnlyProgram) ? ISMINE_SPENDABLE : ISMINE_NO;
     }
 
@@ -3289,7 +3339,12 @@ static bool HasRequiredPQAssetKey(const CWallet& wallet, const CTxOut& output,
         return true;
 
     uint256 program;
-    return GetPQAssetProgram(output.scriptPubKey, program) && wallet.HavePQKey(program);
+    int nVersion = 0;
+    if (!GetPQAssetProgramVersion(output.scriptPubKey, program, nVersion))
+        return false;
+    if (nVersion == 3)
+        return ::IsMine(wallet, CScript() << OP_3 << ToByteVector(program)) == ISMINE_SPENDABLE;
+    return nVersion != 4 && wallet.HavePQKey(program);
 }
 
 void CWallet::AvailableCoinsAll(std::vector<COutput>& vCoins, std::map<std::string, std::vector<COutput> >& mapAssetCoins, bool fGetRVN, bool fGetAssets, bool fOnlySafe, const CCoinControl *coinControl, const CAmount& nMinimumAmount, const CAmount& nMaximumAmount, const CAmount& nMinimumSumAmount, const uint64_t& nMaximumCount, const int& nMinDepth, const int& nMaxDepth) const {
@@ -4364,11 +4419,11 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
             const bool pqAssetsActive = pqAssetActivationHeight >= 0 &&
                 chainActive.Height() + 1 >= pqAssetActivationHeight;
             const auto tagPQAssetOutput = [&](CScript& script,
-                                             const boost::optional<uint256>& program) {
+                                             const boost::optional<uint256>& program, int nVersion) {
                 if (!pqAssetsActive)
                     return true;
                 CScript tagged;
-                if (!program || !BuildPQOnlyAssetScript(script, *program, tagged)) {
+                if (!program || !BuildPQOnlyAssetScript(script, *program, tagged, nVersion)) {
                     strFailReason = _("Active PQ asset output requires a canonical PQ-only asset destination");
                     return false;
                 }
@@ -4440,7 +4495,8 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
             bool pick_new_inputs = true;
             CAmount nValueIn = 0;
             std::map<std::string, CAmount> mapAssetsIn;
-            std::set<uint256> requiredAnchorPrograms;
+            // (witness version, program) of each anchor the selected asset inputs need
+            std::set<std::pair<int, uint256>> requiredAnchorPrograms;
 
             const uint32_t nSequence = CTxIn::SEQUENCE_FINAL - 1;
 
@@ -4544,20 +4600,27 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                     originBlock->nHeight < pqAssetActivationHeight)
                                     continue;
                                 uint256 program;
-                                if (!GetPQAssetProgram(asset.txout.scriptPubKey, program)) {
+                                int nHolderVersion = 0;
+                                if (!GetPQAssetProgramVersion(asset.txout.scriptPubKey, program, nHolderVersion)) {
                                     strFailReason = _("Active PQ asset input has no canonical program");
                                     return false;
                                 }
-                                requiredAnchorPrograms.insert(program);
+                                if (nHolderVersion == 4) {
+                                    strFailReason = _("Assets held by a P2AH move through spendassetauth");
+                                    return false;
+                                }
+                                requiredAnchorPrograms.insert(std::make_pair(nHolderVersion == 3 ? 3 : 2, program));
                             }
 
-                            for (const uint256& program : requiredAnchorPrograms) {
+                            for (const auto& required : requiredAnchorPrograms) {
+                                const int nAnchorVersion = required.first;
+                                const uint256& program = required.second;
                                 bool hasAnchor = false;
                                 for (const CInputCoin& coin : setCoins) {
                                     int version = -1;
                                     std::vector<unsigned char> witnessProgram;
                                     if (coin.txout.scriptPubKey.IsWitnessProgram(version, witnessProgram) &&
-                                        version == 2 && witnessProgram.size() == 32 &&
+                                        version == nAnchorVersion && witnessProgram.size() == 32 &&
                                         std::equal(witnessProgram.begin(), witnessProgram.end(), program.begin())) {
                                         hasAnchor = true;
                                         break;
@@ -4577,7 +4640,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                     int version = -1;
                                     std::vector<unsigned char> witnessProgram;
                                     if (!candidate.txout.scriptPubKey.IsWitnessProgram(version, witnessProgram) ||
-                                        version != 2 || witnessProgram.size() != 32 ||
+                                        version != nAnchorVersion || witnessProgram.size() != 32 ||
                                         !std::equal(witnessProgram.begin(), witnessProgram.end(), program.begin()))
                                         continue;
                                     setCoins.insert(candidate);
@@ -4597,8 +4660,12 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
 
                 if (pqAssetsActive && requiredAnchorPrograms.size() == 1 &&
                     boost::get<CNoDestination>(&coin_control.destChange)) {
-                    scriptChange = GetScriptForDestination(
-                        WitnessV2PQDestination(*requiredAnchorPrograms.begin()));
+                    // Refresh the anchor at the same witness version: a v3 program paid
+                    // as v2 would be unspendable.
+                    const std::pair<int, uint256>& anchor = *requiredAnchorPrograms.begin();
+                    scriptChange = anchor.first == 3
+                        ? GetScriptForDestination(WitnessV3PQScriptDestination(anchor.second))
+                        : GetScriptForDestination(WitnessV2PQDestination(anchor.second));
                 }
                 change_prototype_txout.scriptPubKey = scriptChange;
                 change_prototype_size = GetSerializeSize(change_prototype_txout, SER_DISK, 0);
@@ -4620,6 +4687,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                             if (pqAssetsActive) {
                                 CTxDestination changeDestination;
                                 uint256 changeProgram;
+                                int nChangeVersion = 2;
                                 bool foundChange = false;
                                 if (!boost::get<CNoDestination>(&coin_control.assetDestChange)) {
                                     if (!IsSupportedAssetDestination(coin_control.assetDestChange) ||
@@ -4629,15 +4697,17 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                     }
                                     changeDestination = coin_control.assetDestChange;
                                     changeProgram = *coin_control.pqAssetChangeProgram;
+                                    nChangeVersion = coin_control.pqAssetChangeVersion;
                                     foundChange = true;
                                 } else {
                                     for (const CInputCoin& asset : setAssets) {
                                         CAssetOutputEntry source;
                                         uint256 program;
+                                        int nSourceVersion = 0;
                                         if (!GetAssetData(asset.txout.scriptPubKey, source) ||
                                             source.assetName != assetChange.first ||
-                                            !GetPQAssetProgram(asset.txout.scriptPubKey, program) ||
-                                            !HavePQKey(program))
+                                            !GetPQAssetProgramVersion(asset.txout.scriptPubKey, program, nSourceVersion) ||
+                                            !HasRequiredPQAssetKey(*this, asset.txout, 0, nullptr, pqAssetActivationHeight))
                                             continue;
                                         const auto walletTx = mapWallet.find(asset.outpoint.hash);
                                         if (walletTx == mapWallet.end())
@@ -4661,6 +4731,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                         }
                                         changeDestination = source.destination;
                                         changeProgram = program;
+                                        nChangeVersion = nSourceVersion == 3 ? 3 : 2;
                                         foundChange = true;
                                         break;
                                     }
@@ -4681,7 +4752,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                 CAssetTransfer assetTransfer(assetChange.first, assetChange.second);
                                 assetTransfer.ConstructTransaction(scriptAssetChange);
                                 CScript tagged;
-                                if (!BuildPQOnlyAssetScript(scriptAssetChange, changeProgram, tagged)) {
+                                if (!BuildPQOnlyAssetScript(scriptAssetChange, changeProgram, tagged, nChangeVersion)) {
                                     strFailReason = _("Could not construct canonical PQ asset change");
                                     return false;
                                 }
@@ -4730,7 +4801,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                                 CAssetTransfer assetTransfer(assetChange.first, assetChange.second);
 
                                                 assetTransfer.ConstructTransaction(scriptAssetChange);
-                                                if (!tagPQAssetOutput(scriptAssetChange, coin_control.pqAssetChangeProgram))
+                                                if (!tagPQAssetOutput(scriptAssetChange, coin_control.pqAssetChangeProgram, 2))
                                                     return false;
                                                 CTxOut newAssetTxOut(0, scriptAssetChange);
 
@@ -4745,7 +4816,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                     CAssetTransfer assetTransfer(assetChange.first, assetChange.second);
 
                                     assetTransfer.ConstructTransaction(scriptAssetChange);
-                                    if (!tagPQAssetOutput(scriptAssetChange, coin_control.pqAssetChangeProgram))
+                                    if (!tagPQAssetOutput(scriptAssetChange, coin_control.pqAssetChangeProgram, 2))
                                         return false;
                                     CTxOut newAssetTxOut(0, scriptAssetChange);
 
@@ -4760,7 +4831,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                 CAssetTransfer assetTransfer(assetChange.first, assetChange.second);
 
                                 assetTransfer.ConstructTransaction(scriptAssetChange);
-                                if (!tagPQAssetOutput(scriptAssetChange, coin_control.pqAssetChangeProgram))
+                                if (!tagPQAssetOutput(scriptAssetChange, coin_control.pqAssetChangeProgram, 2))
                                     return false;
                                 CTxOut newAssetTxOut(0, scriptAssetChange);
 
@@ -4811,7 +4882,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                             if (assetType != AssetType::UNIQUE && assetType != AssetType::MSGCHANNEL && assetType != AssetType::QUALIFIER && assetType != AssetType::SUB_QUALIFIER && assetType != AssetType::RESTRICTED) {
                                 CScript ownerScript = GetScriptForDestination(destination);
                                 asset.ConstructOwnerTransaction(ownerScript);
-                                if (!tagPQAssetOutput(ownerScript, coin_control.pqAssetDestinationProgram))
+                                if (!tagPQAssetOutput(ownerScript, coin_control.pqAssetDestinationProgram, coin_control.pqAssetDestinationVersion))
                                     return false;
                                 CTxOut ownerTxOut(0, ownerScript);
                                 txNew.vout.push_back(ownerTxOut);
@@ -4820,7 +4891,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                             // Create the asset transaction and push it back so it is the last CTxOut in the transaction
                             CScript scriptPubKey = GetScriptForDestination(destination);
                             asset.ConstructTransaction(scriptPubKey);
-                            if (!tagPQAssetOutput(scriptPubKey, coin_control.pqAssetDestinationProgram))
+                            if (!tagPQAssetOutput(scriptPubKey, coin_control.pqAssetDestinationProgram, coin_control.pqAssetDestinationVersion))
                                 return false;
                             CTxOut newTxOut(0, scriptPubKey);
                             txNew.vout.push_back(newTxOut);
@@ -4831,7 +4902,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
 
                         // Create the scriptPubKeys for the reissue data, and that owner asset
                         reissueAsset.ConstructTransaction(reissueScript);
-                        if (!tagPQAssetOutput(reissueScript, coin_control.pqAssetDestinationProgram))
+                        if (!tagPQAssetOutput(reissueScript, coin_control.pqAssetDestinationProgram, coin_control.pqAssetDestinationVersion))
                             return false;
 
                         CTxOut reissueTxOut(0, reissueScript);

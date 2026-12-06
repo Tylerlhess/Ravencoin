@@ -177,7 +177,7 @@ static void ResolveAdministrativeAssetReturn(CWallet* pwallet, const std::string
         }
         CKeyID classicalKey;
         uint256 program;
-        if (!DecodePQOnlyAssetDestination(changeAddress, classicalKey, program))
+        if (!DecodeProtectedAssetDestination(changeAddress, classicalKey, program))
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                 "Active PQ authority return requires a canonical PQ-only asset destination");
         return;
@@ -540,7 +540,7 @@ UniValue issue(const JSONRPCRequest& request)
         CKeyID classicalKey;
         uint256 pqProgram;
         if (!IsValidDestination(destination) &&
-            !DecodePQAssetDestination(address, classicalKey, pqProgram)) {
+            !DecodeProtectedAssetDestination(address, classicalKey, pqProgram)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + address);
         }
     } else {
@@ -689,7 +689,7 @@ UniValue issueunique(const JSONRPCRequest& request)
         CKeyID classicalKey;
         uint256 pqProgram;
         if (!IsValidDestination(destination) &&
-            !DecodePQAssetDestination(address, classicalKey, pqProgram)) {
+            !DecodeProtectedAssetDestination(address, classicalKey, pqProgram)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + address);
         }
     } else {
@@ -1211,7 +1211,7 @@ UniValue transfer(const JSONRPCRequest& request)
     CKeyID classicalKey;
     uint256 pqProgram;
     if (!IsValidDestination(to_dest) &&
-        !DecodePQAssetDestination(to_address, classicalKey, pqProgram)) {
+        !DecodeProtectedAssetDestination(to_address, classicalKey, pqProgram)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + to_address);
     }
 
@@ -1255,13 +1255,14 @@ UniValue transfer(const JSONRPCRequest& request)
 
     CTxDestination asset_change_dest = DecodeDestination(asset_change_address);
     uint256 assetChangeProgram;
+    int assetChangeVersion = 2;
     bool hasPQAssetChange = false;
     if (!asset_change_address.empty()) {
         const int activationHeight = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
         const bool pqAssetsActive = activationHeight >= 0 && chainActive.Height() + 1 >= activationHeight;
         if (pqAssetsActive) {
             CKeyID classicalKey;
-            if (!DecodePQOnlyAssetDestination(asset_change_address, classicalKey, assetChangeProgram))
+            if (!DecodeProtectedAssetDestination(asset_change_address, classicalKey, assetChangeProgram, assetChangeVersion))
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                     "Active PQ asset change requires a canonical PQ-only asset destination");
             asset_change_dest = classicalKey;
@@ -1287,6 +1288,7 @@ UniValue transfer(const JSONRPCRequest& request)
     ctrl.assetDestChange = asset_change_dest;
     if (hasPQAssetChange)
         ctrl.pqAssetChangeProgram = assetChangeProgram;
+        ctrl.pqAssetChangeVersion = assetChangeVersion;
 
     // Create the Transaction
     if (!CreateTransferAssetTransaction(pwallet, ctrl, vTransfers, "", error, transaction, reservekey, nRequiredFee))
@@ -1367,7 +1369,8 @@ UniValue transferfromaddresses(const JSONRPCRequest& request)
         CKeyID classicalKey;
         uint256 program;
         if (!IsValidDestination(dest) &&
-            !(pqAssetsActive && DecodePQAssetDestination(address, classicalKey, program)))
+            !(pqAssetsActive && (DecodePQAssetDestination(address, classicalKey, program) ||
+                              DecodeProtectedAssetDestination(address, classicalKey, program))))
             throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("From addresses must be valid addresses. Invalid address: ") + address);
 
         setFromDestinations.insert(address);
@@ -1411,11 +1414,12 @@ UniValue transferfromaddresses(const JSONRPCRequest& request)
 
     CTxDestination asset_change_dest = DecodeDestination(asset_change_address);
     uint256 assetChangeProgram;
+    int assetChangeVersion = 2;
     bool hasPQAssetChange = false;
     if (!asset_change_address.empty()) {
         if (pqAssetsActive) {
             CKeyID classicalKey;
-            if (!DecodePQOnlyAssetDestination(asset_change_address, classicalKey, assetChangeProgram))
+            if (!DecodeProtectedAssetDestination(asset_change_address, classicalKey, assetChangeProgram, assetChangeVersion))
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                     "Active PQ asset change requires a canonical PQ-only asset destination");
             asset_change_dest = classicalKey;
@@ -1443,6 +1447,7 @@ UniValue transferfromaddresses(const JSONRPCRequest& request)
     ctrl.assetDestChange = asset_change_dest;
     if (hasPQAssetChange)
         ctrl.pqAssetChangeProgram = assetChangeProgram;
+        ctrl.pqAssetChangeVersion = assetChangeVersion;
 
     if (!mapAssetCoins.count(asset_name)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Wallet doesn't own the asset_name: " + asset_name));
@@ -1532,7 +1537,8 @@ UniValue transferfromaddress(const JSONRPCRequest& request)
     CKeyID classicalKey;
     uint256 program;
     if (!IsValidDestination(dest) &&
-        !(pqAssetsActive && DecodePQAssetDestination(from_address, classicalKey, program)))
+        !(pqAssetsActive && (DecodePQAssetDestination(from_address, classicalKey, program) ||
+                              DecodeProtectedAssetDestination(from_address, classicalKey, program))))
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("From address must be valid addresses. Invalid address: ") + from_address);
 
     CAmount nAmount = AmountFromValue(request.params[2]);
@@ -1575,11 +1581,12 @@ UniValue transferfromaddress(const JSONRPCRequest& request)
 
     CTxDestination asset_change_dest = DecodeDestination(asset_change_address);
     uint256 assetChangeProgram;
+    int assetChangeVersion = 2;
     bool hasPQAssetChange = false;
     if (!asset_change_address.empty()) {
         if (pqAssetsActive) {
             CKeyID changeClassicalKey;
-            if (!DecodePQOnlyAssetDestination(asset_change_address, changeClassicalKey, assetChangeProgram))
+            if (!DecodeProtectedAssetDestination(asset_change_address, changeClassicalKey, assetChangeProgram, assetChangeVersion))
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                     "Active PQ asset change requires a canonical PQ-only asset destination");
             asset_change_dest = changeClassicalKey;
@@ -1608,6 +1615,7 @@ UniValue transferfromaddress(const JSONRPCRequest& request)
     ctrl.assetDestChange = asset_change_dest;
     if (hasPQAssetChange)
         ctrl.pqAssetChangeProgram = assetChangeProgram;
+        ctrl.pqAssetChangeVersion = assetChangeVersion;
 
     if (!mapAssetCoins.count(asset_name)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Wallet doesn't own the asset_name: " + asset_name));
@@ -2481,7 +2489,7 @@ UniValue issuequalifierasset(const JSONRPCRequest& request)
         CKeyID classicalKey;
         uint256 pqProgram;
         if (!IsValidDestination(destination) &&
-            !DecodePQAssetDestination(address, classicalKey, pqProgram)) {
+            !DecodeProtectedAssetDestination(address, classicalKey, pqProgram)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + address);
         }
     } else {
@@ -2619,7 +2627,7 @@ UniValue issuerestrictedasset(const JSONRPCRequest& request)
     CKeyID classicalKey;
     uint256 pqProgram;
     const bool isPQAssetDestination =
-        DecodePQAssetDestination(to_address, classicalKey, pqProgram);
+        DecodeProtectedAssetDestination(to_address, classicalKey, pqProgram);
     if (!IsValidDestination(destination) && !isPQAssetDestination) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + to_address);
     }
@@ -2770,7 +2778,7 @@ UniValue reissuerestrictedasset(const JSONRPCRequest& request)
     CKeyID classicalKey;
     uint256 pqProgram;
     if (!IsValidDestination(to_dest) &&
-        !DecodePQAssetDestination(to_address, classicalKey, pqProgram)) {
+        !DecodeProtectedAssetDestination(to_address, classicalKey, pqProgram)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + to_address);
     }
 
@@ -2897,7 +2905,7 @@ UniValue transferqualifier(const JSONRPCRequest& request)
     CKeyID classicalKey;
     uint256 pqProgram;
     if (!IsValidDestination(to_dest) &&
-        !DecodePQAssetDestination(to_address, classicalKey, pqProgram)) {
+        !DecodeProtectedAssetDestination(to_address, classicalKey, pqProgram)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + to_address);
     }
 

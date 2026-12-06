@@ -12,12 +12,14 @@
 #include "consensus/validation.h"
 #include "crypto/mldsa.h"
 #include "crypto/sha256.h"
+#include "hash.h"
 #include "key.h"
 #include "policy/policy.h"
 #include "pqkey.h"
 #include "primitives/transaction.h"
 #include "script/interpreter.h"
 #include "script/script_error.h"
+#include "script/sign.h"
 #include "script/standard.h"
 #include "test/test_raven.h"
 
@@ -351,6 +353,121 @@ BOOST_AUTO_TEST_CASE(address_solver_and_weight)
     SetWitness(s, {SignV3(key, s.tx, ws)}, ws);
     const int64_t discount = GetPQScriptWitnessInputDiscount(CTransaction(s.tx).vin[0]);
     BOOST_CHECK_EQUAL(discount, (2421 + 1312) * (PQ_WITNESS_SCALE_FACTOR - WITNESS_SCALE_FACTOR) / PQ_WITNESS_SCALE_FACTOR);
+}
+
+BOOST_AUTO_TEST_CASE(wallet_template_parser)
+{
+    const CPQKey a = NewKey(), b = NewKey();
+    int nRequired = 0;
+    bool fSingle = false, fTimelocked = false;
+    std::vector<std::vector<unsigned char>> keys;
+
+    const CScript single = CScript() << PubBytes(a) << OP_CHECKSIG;
+    BOOST_CHECK(ParsePQScriptTemplate(single, nRequired, keys, fSingle, &fTimelocked));
+    BOOST_CHECK(fSingle && !fTimelocked && nRequired == 1 && keys.size() == 1);
+
+    const CScript multi = MultisigScript(1, {a, b});
+    BOOST_CHECK(ParsePQScriptTemplate(multi, nRequired, keys, fSingle, &fTimelocked));
+    BOOST_CHECK(!fSingle && !fTimelocked && nRequired == 1 && keys.size() == 2);
+
+    // Timelocked forms are recognized and reported, so the wallet won't select them
+    const CScript cltv = CScript() << 500 << OP_CHECKLOCKTIMEVERIFY << OP_DROP << PubBytes(a) << OP_CHECKSIG;
+    BOOST_CHECK(ParsePQScriptTemplate(cltv, nRequired, keys, fSingle, &fTimelocked));
+    BOOST_CHECK(fTimelocked);
+    const CScript csv = CScript() << 3 << OP_CHECKSEQUENCEVERIFY << OP_DROP << PubBytes(a) << OP_CHECKSIG;
+    BOOST_CHECK(ParsePQScriptTemplate(csv, nRequired, keys, fSingle, &fTimelocked));
+    BOOST_CHECK(fTimelocked);
+
+    // A lock prefix that isn't a plain number can never be satisfied or isn't what it seems
+    const CScript badLock = CScript() << OP_RETURN << OP_CHECKLOCKTIMEVERIFY << OP_DROP << PubBytes(a) << OP_CHECKSIG;
+    BOOST_CHECK(!ParsePQScriptTemplate(badLock, nRequired, keys, fSingle, &fTimelocked));
+
+    // Malformed templates
+    const std::vector<unsigned char> shortKey(33, 2);
+    BOOST_CHECK(!ParsePQScriptTemplate(CScript() << shortKey << OP_CHECKSIG, nRequired, keys, fSingle));
+    BOOST_CHECK(!ParsePQScriptTemplate(CScript() << OP_2 << PubBytes(a) << OP_1 << OP_CHECKMULTISIG, nRequired, keys, fSingle));
+    BOOST_CHECK(!ParsePQScriptTemplate(CScript() << OP_1 << PubBytes(a) << PubBytes(b) << OP_1 << OP_CHECKMULTISIG, nRequired, keys, fSingle));
+    BOOST_CHECK(!ParsePQScriptTemplate(CScript() << OP_1 << PubBytes(a) << shortKey << OP_2 << OP_CHECKMULTISIG, nRequired, keys, fSingle));
+    BOOST_CHECK(!ParsePQScriptTemplate(CScript(), nRequired, keys, fSingle));
+    BOOST_CHECK(!ParsePQScriptTemplate(CScript() << OP_SHA256 << OP_CHECKSIG, nRequired, keys, fSingle));
+}
+
+BOOST_AUTO_TEST_CASE(combine_partial_signatures)
+{
+    const std::vector<CPQKey> keys = {NewKey(), NewKey(), NewKey()};
+    const CScript ws = MultisigScript(2, keys);
+    Spend s = MakeSpend(ws);
+    const CTransaction tx(s.tx);
+    const TransactionSignatureChecker checker(&tx, 0, AMOUNT, Context());
+    const CScript& spk = s.funding.vout[0].scriptPubKey;
+    const std::vector<unsigned char> wsBytes(ws.begin(), ws.end());
+
+    SignatureData first, second;
+    first.scriptWitness.stack = {{}, SignV3(keys[2], s.tx, ws), {}, wsBytes};
+    second.scriptWitness.stack = {{}, SignV3(keys[0], s.tx, ws), {}, wsBytes};
+
+    // Either order yields the signatures in key order, which is what consensus needs
+    for (const auto& order : {std::make_pair(first, second), std::make_pair(second, first)}) {
+        const SignatureData merged = CombineSignatures(spk, checker, order.first, order.second);
+        Spend done = s;
+        done.tx.vin[0].scriptWitness = merged.scriptWitness;
+        ScriptError error;
+        BOOST_CHECK(Verify(done, ACTIVE_FLAGS, error));
+    }
+
+    // A partial transaction carrying another script must not displace the right one
+    const CScript other = MultisigScript(1, {keys[0]});
+    SignatureData forged;
+    forged.scriptWitness.stack = {{}, SignV3(keys[2], s.tx, ws), std::vector<unsigned char>(other.begin(), other.end())};
+    for (const auto& order : {std::make_pair(forged, first), std::make_pair(first, forged)}) {
+        const SignatureData merged = CombineSignatures(spk, checker, order.first, order.second);
+        BOOST_REQUIRE(!merged.scriptWitness.stack.empty());
+        BOOST_CHECK(std::vector<unsigned char>(merged.scriptWitness.stack.back()) == wsBytes);
+    }
+
+    // Garbage and signatures by keys outside the script are dropped
+    SignatureData stray;
+    stray.scriptWitness.stack = {{}, SignV3(NewKey(), s.tx, ws), std::vector<unsigned char>(2421, 7), wsBytes};
+    const SignatureData merged = CombineSignatures(spk, checker, stray, first);
+    BOOST_REQUIRE_EQUAL(merged.scriptWitness.stack.size(), 4U);
+    BOOST_CHECK(std::vector<unsigned char>(merged.scriptWitness.stack[1]) == std::vector<unsigned char>(first.scriptWitness.stack[1]));
+    BOOST_CHECK(merged.scriptWitness.stack[2].empty());
+}
+
+BOOST_AUTO_TEST_CASE(protected_recipient_decoding)
+{
+    const CScript ws = CScript() << PubBytes(NewKey()) << OP_CHECKSIG;
+    uint256 program;
+    CSHA256().Write(ws.data(), ws.size()).Finalize(program.begin());
+
+    CKeyID id;
+    uint256 decoded;
+    int nVersion = 0;
+    for (int version : {2, 3, 4}) {
+        const std::string text = EncodeProtectedAssetDestination(version, program);
+        BOOST_REQUIRE(!text.empty());
+        BOOST_CHECK(DecodeProtectedAssetDestination(text, id, decoded, nVersion));
+        BOOST_CHECK_EQUAL(nVersion, version);
+        BOOST_CHECK(decoded == program);
+        BOOST_CHECK(id == CKeyID(Hash160(program.begin(), program.end())));
+    }
+    BOOST_CHECK(EncodeProtectedAssetDestination(1, program).empty());
+
+    const std::string v3 = EncodeDestination(WitnessV3PQScriptDestination(program));
+    const std::string holderID = EncodeDestination(CKeyID(Hash160(program.begin(), program.end())));
+
+    // The holder ID has to commit to the program
+    const std::string wrongID = EncodeDestination(CKeyID(uint160()));
+    BOOST_CHECK(!DecodeProtectedAssetDestination(wrongID + "|" + v3, id, decoded, nVersion));
+    // Bare script or key addresses, classical addresses and malformed pairs are refused
+    BOOST_CHECK(!DecodeProtectedAssetDestination(v3, id, decoded, nVersion));
+    BOOST_CHECK(!DecodeProtectedAssetDestination(holderID, id, decoded, nVersion));
+    BOOST_CHECK(!DecodeProtectedAssetDestination(holderID + "|", id, decoded, nVersion));
+    BOOST_CHECK(!DecodeProtectedAssetDestination("|" + v3, id, decoded, nVersion));
+    BOOST_CHECK(!DecodeProtectedAssetDestination(holderID + "|" + v3 + "|" + v3, id, decoded, nVersion));
+    BOOST_CHECK(!DecodeProtectedAssetDestination(holderID + "|" + holderID, id, decoded, nVersion));
+    BOOST_CHECK(!DecodeProtectedAssetDestination(holderID + "|" + EncodeDestination(CAssetAuthID(program)), id, decoded, nVersion));
+    BOOST_CHECK(!DecodeProtectedAssetDestination("", id, decoded, nVersion));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

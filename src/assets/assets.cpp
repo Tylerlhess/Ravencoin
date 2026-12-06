@@ -4373,8 +4373,11 @@ std::string EncodeContextualAssetDestination(const CScript& script,
         (originHeight < 0 || originHeight >= pqAssetActivationHeight)) {
         const CKeyID* classicalKey = boost::get<CKeyID>(&destination);
         uint256 program;
-        if (!classicalKey || !GetPQAssetProgram(script, program))
+        int nHolderVersion = 0;
+        if (!classicalKey || !GetPQAssetProgramVersion(script, program, nHolderVersion))
             return std::string();
+        if (nHolderVersion == 3 || nHolderVersion == 4)
+            return EncodeProtectedAssetDestination(nHolderVersion, program);
         return EncodePQAssetDestination(*classicalKey, program);
     }
     return EncodeDestination(destination);
@@ -4859,7 +4862,8 @@ bool SelectSupportedAssetChangeAddress(CWallet* pwallet, CCoinControl& coinContr
 bool SelectProtectedAssetReturn(CWallet* pwallet, const std::string& authorityName,
                                 CTxDestination& destination, uint256& program,
                                 std::pair<int, std::string>& error,
-                                CCoinControl* coinControl = nullptr)
+                                CCoinControl* coinControl = nullptr,
+                                int* pHolderVersion = nullptr)
 {
     LOCK2(cs_main, pwallet->cs_wallet);
     const int activationHeight = GetPQAssetActivationHeightForPrev(
@@ -4885,10 +4889,14 @@ bool SelectProtectedAssetReturn(CWallet* pwallet, const std::string& authorityNa
             const COutPoint outpoint(output.tx->GetHash(), output.i);
             if (!selectedAssets.empty() && selectedAssets.front() != outpoint)
                 continue;
+            // fSpendable already means the wallet can satisfy a v3 script holder.
+            int nHolderVersion = 0;
             if (!output.fSpendable ||
-                !GetPQAssetProgram(output.tx->tx->vout[output.i].scriptPubKey, program) ||
-                !pwallet->HavePQKey(program))
+                !GetPQAssetProgramVersion(output.tx->tx->vout[output.i].scriptPubKey, program, nHolderVersion) ||
+                nHolderVersion == 4 ||
+                (nHolderVersion != 3 && !pwallet->HavePQKey(program)))
                 continue;
+            const int nAnchorVersion = nHolderVersion == 3 ? 3 : 2;
             CAssetOutputEntry authority;
             if (!GetAssetData(output.tx->tx->vout[output.i].scriptPubKey, authority) ||
                 authority.assetName != authorityName ||
@@ -4906,12 +4914,14 @@ bool SelectProtectedAssetReturn(CWallet* pwallet, const std::string& authorityNa
                     int version = -1;
                     std::vector<unsigned char> witnessProgram;
                     return coin.tx->tx->vout[coin.i].scriptPubKey.IsWitnessProgram(version, witnessProgram) &&
-                           version == 2 && witnessProgram.size() == 32 &&
+                           version == nAnchorVersion && witnessProgram.size() == 32 &&
                            std::equal(witnessProgram.begin(), witnessProgram.end(), program.begin());
                 });
             if (!historical && !hasAnchor)
                 continue;
             destination = authority.destination;
+            if (pHolderVersion)
+                *pHolderVersion = nAnchorVersion;
             if (coinControl) {
                 coinControl->SelectAsset(outpoint);
                 coinControl->fRequireSelectedAssetInputs = true;
@@ -4934,8 +4944,13 @@ bool GetWalletProtectedAssetReturnDescriptor(CWallet* pwallet, const std::string
 {
     CTxDestination destination;
     uint256 program;
-    if (!SelectProtectedAssetReturn(pwallet, authorityName, destination, program, error))
+    int nHolderVersion = 2;
+    if (!SelectProtectedAssetReturn(pwallet, authorityName, destination, program, error, nullptr, &nHolderVersion))
         return false;
+    if (nHolderVersion == 3) {
+        descriptor = EncodeProtectedAssetDestination(3, program);
+        return !descriptor.empty();
+    }
     const CKeyID* classicalKey = boost::get<CKeyID>(&destination);
     if (!classicalKey) {
         error = std::make_pair(RPC_WALLET_ERROR, "Protected authority has no canonical P2PKH destination");
@@ -4977,13 +4992,15 @@ bool CreateAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, const s
     if (pqAssetsActive) {
         CKeyID classicalKey;
         uint256 program;
-        if (!DecodePQOnlyAssetDestination(address, classicalKey, program)) {
+        int nHolderVersion = 2;
+        if (!DecodeProtectedAssetDestination(address, classicalKey, program, nHolderVersion)) {
             error = std::make_pair(RPC_INVALID_ADDRESS_OR_KEY,
                 "Active PQ asset issuance requires a canonical PQ-only asset destination");
             return false;
         }
         assetDestination = classicalKey;
         coinControl.pqAssetDestinationProgram = program;
+        coinControl.pqAssetDestinationVersion = nHolderVersion;
     } else if (!CheckSupportedAssetAddress(address, error)) {
         return false;
     }
@@ -5038,16 +5055,18 @@ bool CreateAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, const s
          assetType == AssetType::SUB_QUALIFIER);
     if (protectedAuthorityReturn) {
         CTxDestination parentDestination;
+        int nParentVersion = 2;
         const std::string authorityName = assetType == AssetType::SUB_QUALIFIER
             ? parentName
             : (assetType == AssetType::RESTRICTED ? parentName.substr(1) : parentName) + OWNER_TAG;
         if (!SelectProtectedAssetReturn(pwallet, authorityName,
                                         parentDestination, protectedParentProgram,
-                                        error, &coinControl))
+                                        error, &coinControl, &nParentVersion))
             return false;
         asset_change_address = EncodeDestination(parentDestination);
         coinControl.assetDestChange = parentDestination;
         coinControl.pqAssetChangeProgram = protectedParentProgram;
+        coinControl.pqAssetChangeVersion = nParentVersion;
     } else if (needsAssetChange &&
         !SelectSupportedAssetChangeAddress(pwallet, coinControl, reservekey, change_address, asset_change_address, error)) {
         return false;
@@ -5222,13 +5241,15 @@ bool CreateReissueAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, 
     if (pqAssetsActive) {
         CKeyID classicalKey;
         uint256 program;
-        if (!DecodePQOnlyAssetDestination(address, classicalKey, program)) {
+        int nHolderVersion = 2;
+        if (!DecodeProtectedAssetDestination(address, classicalKey, program, nHolderVersion)) {
             error = std::make_pair(RPC_INVALID_ADDRESS_OR_KEY,
                 "Active PQ reissue requires a canonical PQ-only asset destination");
             return false;
         }
         assetDestination = classicalKey;
         coinControl.pqAssetDestinationProgram = program;
+        coinControl.pqAssetDestinationVersion = nHolderVersion;
     } else if (!CheckSupportedAssetAddress(address, error)) {
         return false;
     }
@@ -5332,9 +5353,10 @@ bool CreateReissueAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, 
         (asset_type == AssetType::RESTRICTED ? stripped_asset_name : asset_name) + OWNER_TAG;
     CTxDestination ownerReturnDestination = DecodeDestination(asset_change_address);
     uint256 ownerReturnProgram;
+    int nOwnerReturnVersion = 2;
     if (pqAssetsActive &&
         !SelectProtectedAssetReturn(pwallet, ownerName, ownerReturnDestination,
-                                    ownerReturnProgram, error, &coinControl))
+                                    ownerReturnProgram, error, &coinControl, &nOwnerReturnVersion))
         return false;
     CScript scriptTransferOwnerAsset = GetScriptForDestination(ownerReturnDestination);
     CAssetTransfer ownerTransfer(ownerName, OWNER_ASSET_AMOUNT);
@@ -5342,7 +5364,7 @@ bool CreateReissueAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, 
     if (pqAssetsActive) {
         CScript pqOnly;
         if (!BuildPQOnlyAssetScript(scriptTransferOwnerAsset,
-                                    ownerReturnProgram, pqOnly)) {
+                                    ownerReturnProgram, pqOnly, nOwnerReturnVersion)) {
             error = std::make_pair(RPC_WALLET_ERROR,
                 "Could not construct protected owner-token return");
             return false;
@@ -5466,9 +5488,10 @@ bool CreateTransferAssetTransaction(CWallet* pwallet, const CCoinControl& coinCo
 
         CTxDestination assetDestination = DecodeDestination(address);
         uint256 pqProgram;
+        int nHolderVersion = 2;
         if (pqAssetsActive) {
             CKeyID classicalKey;
-            if (!DecodePQOnlyAssetDestination(address, classicalKey, pqProgram)) {
+            if (!DecodeProtectedAssetDestination(address, classicalKey, pqProgram, nHolderVersion)) {
                 error = std::make_pair(RPC_INVALID_ADDRESS_OR_KEY,
                     "Active PQ asset transfer requires a canonical PQ-only asset destination");
                 return false;
@@ -5535,7 +5558,7 @@ bool CreateTransferAssetTransaction(CWallet* pwallet, const CCoinControl& coinCo
         assetTransfer.ConstructTransaction(scriptPubKey);
         if (pqAssetsActive) {
             CScript pqOnly;
-            if (!BuildPQOnlyAssetScript(scriptPubKey, pqProgram, pqOnly)) {
+            if (!BuildPQOnlyAssetScript(scriptPubKey, pqProgram, pqOnly, nHolderVersion)) {
                 error = std::make_pair(RPC_TRANSACTION_ERROR,
                     "Could not construct a canonical PQ asset transfer output");
                 return false;

@@ -23,6 +23,8 @@
 #include "rpc/safemode.h"
 #include "rpc/server.h"
 #include "script/sign.h"
+#include "script/ismine.h"
+#include "crypto/sha256.h"
 #include "timedata.h"
 #include "util.h"
 #include "utiltime.h"
@@ -234,6 +236,152 @@ UniValue getnewaddress(const JSONRPCRequest& request)
     return EncodeDestination(keyID);
 }
 
+
+// ---------------- RIP-25 witness v3: post-quantum scripts ----------------
+
+static UniValue DescribePQScript(const CScript& witnessScript)
+{
+    uint256 scriptHash;
+    CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(scriptHash.begin());
+    UniValue result(UniValue::VOBJ);
+    result.push_back(Pair("address", EncodeDestination(WitnessV3PQScriptDestination(scriptHash))));
+    result.push_back(Pair("witness_program", scriptHash.GetHex()));
+    result.push_back(Pair("witness_script", HexStr(witnessScript.begin(), witnessScript.end())));
+    result.push_back(Pair("asset_destination", EncodeProtectedAssetDestination(3, scriptHash)));
+    int nRequired = 0;
+    bool fSingle = false;
+    std::vector<std::vector<unsigned char>> keys;
+    if (ParsePQScriptTemplate(witnessScript, nRequired, keys, fSingle)) {
+        result.push_back(Pair("template", fSingle ? "single-key" : "multisig"));
+        result.push_back(Pair("sigsrequired", nRequired));
+        result.push_back(Pair("keys", (int)keys.size()));
+    } else {
+        result.push_back(Pair("template", "custom"));
+    }
+    return result;
+}
+
+static CScript ParsePQScriptHex(const UniValue& value)
+{
+    const std::vector<unsigned char> bytes = ParseHexV(value, "witness_script");
+    if (bytes.empty() || bytes.size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("witness_script must be 1 to %d bytes", MAX_PQ_WITNESS_SCRIPT_SIZE));
+    return CScript(bytes.begin(), bytes.end());
+}
+
+UniValue getpqpubkey(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error(
+            "getpqpubkey \"pqaddress\"\n"
+            "Returns the 1312-byte ML-DSA-44 public key (hex) of a wallet PQ address, for building PQ scripts.\n");
+    LOCK2(cs_main, pwallet->cs_wallet);
+    const CTxDestination dest = DecodeDestination(request.params[0].get_str());
+    const WitnessV2PQDestination* pq = boost::get<WitnessV2PQDestination>(&dest);
+    if (!pq)
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Not a post-quantum (witness v2) address");
+    CPQPubKey pubkey;
+    if (!pwallet->GetPQPubKey(pq->witnessProgram, pubkey))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Public key for this address is not in the wallet");
+    const std::vector<unsigned char> vch = pubkey.GetVch();
+    return HexStr(vch.begin(), vch.end());
+}
+
+UniValue createpqscriptaddress(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error(
+            "createpqscriptaddress \"witness_script\"\n"
+            "Returns the witness-v3 post-quantum script address for a witness script (hex), its program,\n"
+            "and the asset destination for holding assets under it. Does not touch the wallet.\n");
+    return DescribePQScript(ParsePQScriptHex(request.params[0]));
+}
+
+UniValue importpqscript(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.empty() || request.params.size() > 2)
+        throw std::runtime_error(
+            "importpqscript \"witness_script\" ( \"label\" )\n"
+            "Stores a post-quantum witness script so the wallet can track and sign for its v3 address.\n"
+            "Scripts whose keys are all in the wallet become spendable. Partly owned and timelocked scripts are\n"
+            "watched: spend them with createrawtransaction, signrawtransaction and combinerawtransaction.\n"
+            "Does not rescan: import before the address receives funds, or rescan afterwards.\n");
+    LOCK2(cs_main, pwallet->cs_wallet);
+    if (!IsPQHybridDeployed())
+        throw JSONRPCError(RPC_WALLET_ERROR, "RIP-25 is not active on this network; refusing to track an unprotected witness-v3 address");
+    const CScript witnessScript = ParsePQScriptHex(request.params[0]);
+    std::string strLabel;
+    if (request.params.size() > 1 && !request.params[1].isNull())
+        strLabel = AccountFromValue(request.params[1]);
+    if (!pwallet->AddWitnessV3Script(witnessScript))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to store the witness script");
+    const CScript spk = GetScriptForWitnessV3PQScript(witnessScript);
+    CTxDestination dest;
+    ExtractDestination(spk, dest);
+    if (::IsMine(*pwallet, spk) != ISMINE_SPENDABLE && !pwallet->HaveWatchOnly(spk))
+        pwallet->AddWatchOnly(spk, 0);
+    pwallet->SetAddressBook(dest, strLabel, "receive");
+    UniValue result = DescribePQScript(witnessScript);
+    result.push_back(Pair("ismine", ::IsMine(*pwallet, spk) == ISMINE_SPENDABLE));
+    return result;
+}
+
+UniValue addpqmultisigaddress(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() < 2 || request.params.size() > 3)
+        throw std::runtime_error(
+            "addpqmultisigaddress nrequired [\"key\",...] ( \"label\" )\n"
+            "Builds an m-of-n post-quantum multisig witness script (OP_m <pk>... OP_n OP_CHECKMULTISIG)\n"
+            "and imports it. Each key is a wallet PQ address or a 1312-byte ML-DSA-44 public key (hex).\n");
+    LOCK2(cs_main, pwallet->cs_wallet);
+    if (!IsPQHybridDeployed())
+        throw JSONRPCError(RPC_WALLET_ERROR, "RIP-25 is not active on this network");
+    const int nRequired = request.params[0].get_int();
+    const UniValue& keysIn = request.params[1].get_array();
+    if (keysIn.size() < 1 || keysIn.size() > 16 || nRequired < 1 || nRequired > (int)keysIn.size())
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Need 1 <= nrequired <= number of keys <= 16");
+    CScript witnessScript;
+    witnessScript << CScript::EncodeOP_N(nRequired);
+    for (size_t i = 0; i < keysIn.size(); ++i) {
+        const std::string key = keysIn[i].get_str();
+        std::vector<unsigned char> pubkey;
+        const CTxDestination dest = DecodeDestination(key);
+        if (const WitnessV2PQDestination* pq = boost::get<WitnessV2PQDestination>(&dest)) {
+            CPQPubKey pqPubKey;
+            if (!pwallet->GetPQPubKey(pq->witnessProgram, pqPubKey))
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Key for " + key + " is not in the wallet; pass its public key instead");
+            pubkey = pqPubKey.GetVch();
+        } else if (IsHex(key)) {
+            pubkey = ParseHex(key);
+        }
+        if (pubkey.size() != 1312)
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Not a PQ address or 1312-byte ML-DSA-44 public key: " + key.substr(0, 40));
+        witnessScript << pubkey;
+    }
+    witnessScript << CScript::EncodeOP_N(keysIn.size()) << OP_CHECKMULTISIG;
+    if (witnessScript.size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Witness script too large");
+    std::string strLabel;
+    if (request.params.size() > 2 && !request.params[2].isNull())
+        strLabel = AccountFromValue(request.params[2]);
+    if (!pwallet->AddWitnessV3Script(witnessScript))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to store the witness script");
+    const CScript spk = GetScriptForWitnessV3PQScript(witnessScript);
+    CTxDestination dest;
+    ExtractDestination(spk, dest);
+    if (::IsMine(*pwallet, spk) != ISMINE_SPENDABLE && !pwallet->HaveWatchOnly(spk))
+        pwallet->AddWatchOnly(spk, 0);
+    pwallet->SetAddressBook(dest, strLabel, "receive");
+    UniValue result = DescribePQScript(witnessScript);
+    result.push_back(Pair("ismine", ::IsMine(*pwallet, spk) == ISMINE_SPENDABLE));
+    return result;
+}
 
 UniValue getnewpqaddress(const JSONRPCRequest& request)
 {
@@ -3758,6 +3906,10 @@ static const CRPCCommand commands[] =
     { "wallet",             "getmywords",               &getmywords,                        {} },
     { "wallet",             "getnewaddress",            &getnewaddress,            {"account"} },
     { "wallet",             "getnewpqaddress",          &getnewpqaddress,          {"account"} },
+    { "wallet",             "getpqpubkey",              &getpqpubkey,              {"pqaddress"} },
+    { "wallet",             "createpqscriptaddress",    &createpqscriptaddress,    {"witness_script"} },
+    { "wallet",             "importpqscript",           &importpqscript,           {"witness_script", "label"} },
+    { "wallet",             "addpqmultisigaddress",     &addpqmultisigaddress,     {"nrequired", "keys", "label"} },
     { "wallet",             "recoverpqkeys",            &recoverpqkeys,            {"start_index", "end_index", "start_height", "stop_height"} },
     { "wallet",             "getnewpqassetaddress",     &getnewpqassetaddress,     {"account"} },
     { "wallet",             "listpqassetaddresses",     &listpqassetaddresses,     {} },

@@ -24,7 +24,11 @@ public:
 
     //! Asset-only witness-v2 programs paired with classical P2PKH destinations.
     boost::optional<uint256> pqAssetDestinationProgram;
+    //! RIP-25 holder of new asset outputs: 2 PQ key, 3 PQ script, 4 P2AH
+    int pqAssetDestinationVersion = 2;
     boost::optional<uint256> pqAssetChangeProgram;
+    //! RIP-25 holder of asset change: 2 PQ key, 3 PQ script, 4 P2AH
+    int pqAssetChangeVersion = 2;
 
     //! If false, allows unselected inputs, but requires all selected inputs be used
     bool fAllowOtherInputs;
@@ -58,7 +62,9 @@ public:
         destChange = CNoDestination();
         assetDestChange = CNoDestination();
         pqAssetDestinationProgram.reset();
+        pqAssetDestinationVersion = 2;
         pqAssetChangeProgram.reset();
+        pqAssetChangeVersion = 2;
         fAllowOtherInputs = false;
         fRequireSelectedAssetInputs = false;
         fAllowWatchOnly = false;

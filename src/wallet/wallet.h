@@ -992,6 +992,9 @@ public:
     bool AddAssetAuthPreimage(const std::vector<unsigned char>& vchPreimage) override;
     //! Adds a P2AH preimage to the store, without saving it to disk (used by LoadWallet)
     bool LoadAssetAuthPreimage(const std::vector<unsigned char>& vchPreimage);
+    //! RIP-25 witness v3: store a post-quantum witness script (memory and wallet DB)
+    bool AddWitnessV3Script(const CScript& witnessScript) override;
+    bool LoadWitnessV3Script(const CScript& witnessScript);
 
     //! Adds a destination data tuple to the store, and saves it to disk
     bool AddDestData(const CTxDestination &dest, const std::string &key, const std::string &value);
@@ -1101,6 +1104,9 @@ public:
     bool AddAccountingEntry(const CAccountingEntry&, CWalletDB *pwalletdb);
     template <typename ContainerType>
     bool DummySignTx(CMutableTransaction &txNew, const ContainerType &coins) const;
+    //! Sizes a v3 input from its stored witness script, so fee estimates cover the script and each signature.
+    bool DummySignPQScript(const CScript& scriptPubKey, int witnessVersion, const std::vector<unsigned char>& witnessProgram,
+                           CMutableTransaction& txNew, int nIn) const;
 
     static CFeeRate minTxFee;
     static CFeeRate fallbackFee;
@@ -1373,6 +1379,8 @@ bool CWallet::DummySignTx(CMutableTransaction &txNew, const ContainerType &coins
                 pqDummy.scriptWitness.stack.push_back(std::vector<unsigned char>(2420, 0)); // ML-DSA-44 sig
                 pqDummy.scriptWitness.stack.push_back(std::vector<unsigned char>(1312, 0)); // ML-DSA-44 pk
                 UpdateTransaction(txNew, nIn, pqDummy);
+            } else if (DummySignPQScript(scriptPubKey, witnessversion, witnessprogram, txNew, nIn)) {
+                // RIP-25 witness v3 sized from the stored witness script
             } else {
                 // just add dummy 256 bytes as sigdata if this fails (can't necessarily sign for all inputs)
                 CScript dummyScript = CScript(cstrZeros, cstrZeros + 256);

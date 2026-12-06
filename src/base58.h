@@ -177,6 +177,18 @@ std::string EncodePQAssetDestination(const CKeyID& classicalKey, const uint256& 
 bool DecodePQAssetDestination(const std::string& descriptor, CKeyID& classicalKey, uint256& pqProgram);
 bool DecodePQOnlyAssetDestination(const std::string& descriptor, CKeyID& assetID, uint256& pqProgram);
 
+/**
+ * RIP-25 recipient of a protected asset output. Accepts:
+ *   "assetID|<PQ key address>"    -> version 2 (held at a PQ key)
+ *   "assetID|<PQ script address>" -> version 3 (held at a PQ script)
+ *   "<P2AH address>"              -> version 4 (held by a P2AH)
+ * In each case assetID is Hash160(program) and both halves are canonical.
+ */
+bool DecodeProtectedAssetDestination(const std::string& str, CKeyID& assetID, uint256& program, int& nVersion);
+bool DecodeProtectedAssetDestination(const std::string& str, CKeyID& assetID, uint256& program);
+/** Inverse of DecodeProtectedAssetDestination. */
+std::string EncodeProtectedAssetDestination(int nVersion, const uint256& program);
+
 bool IsValidDestinationString(const std::string& str);
 bool IsValidDestinationString(const std::string& str, const CChainParams& params);
 

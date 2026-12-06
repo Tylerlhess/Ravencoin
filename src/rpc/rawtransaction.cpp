@@ -677,10 +677,10 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
     }
 
     const auto decodeAssetChange = [&](const std::string& address, const std::string& field,
-                                       uint256& program) -> CTxDestination {
+                                       uint256& program, int& nVersion) -> CTxDestination {
         if (pqAssetsActive) {
             CKeyID classicalKey;
-            if (!DecodePQOnlyAssetDestination(address, classicalKey, program))
+            if (!DecodeProtectedAssetDestination(address, classicalKey, program, nVersion))
                 throw JSONRPCError(RPC_INVALID_PARAMETER,
                     "Invalid parameter, " + field + " must be a canonical PQ-only asset destination");
             return classicalKey;
@@ -695,9 +695,9 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
         return destination;
     };
 
-    const auto tagAssetScript = [](CScript& script, const uint256& program) {
+    const auto tagAssetScript = [](CScript& script, const uint256& program, int nVersion) {
         CScript tagged;
-        if (!BuildPQOnlyAssetScript(script, program, tagged))
+        if (!BuildPQOnlyAssetScript(script, program, tagged, nVersion))
             throw JSONRPCError(RPC_INVALID_PARAMETER,
                 "Could not construct a canonical PQ asset output");
         script = std::move(tagged);
@@ -716,9 +716,10 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
             const bool isAssetOutput = sendTo[name_].type() == UniValue::VOBJ;
             CTxDestination destination;
             uint256 assetProgram;
+            int assetHolderVersion = 2;
             if (pqAssetsActive && isAssetOutput) {
                 CKeyID classicalKey;
-                if (!DecodePQOnlyAssetDestination(name_, classicalKey, assetProgram))
+                if (!DecodeProtectedAssetDestination(name_, classicalKey, assetProgram, assetHolderVersion))
                     throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
                         "Active PQ asset output requires a canonical PQ-only asset destination");
                 destination = classicalKey;
@@ -954,9 +955,10 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
                     CTxDestination ownerChangeDestination;
                     uint256 ownerChangeProgram;
+                    int ownerChangeVersion = 2;
                     if (fHasOwnerChange)
                         ownerChangeDestination = decodeAssetChange(
-                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram);
+                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram, ownerChangeVersion);
 
                     if (IsAssetNameAnRestricted(asset_name.get_str()))
                         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, asset_name can't be a restricted asset name. Please use reissue_restricted with the correct parameters");
@@ -980,7 +982,7 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     CAssetTransfer transfer_owner(asset_name.get_str() + OWNER_TAG, OWNER_ASSET_AMOUNT);
                     transfer_owner.ConstructTransaction(owner_asset_transfer_script);
                     if (pqAssetsActive && fHasOwnerChange)
-                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram);
+                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram, ownerChangeVersion);
 
                     // Create the scripts for the reissued assets
                     CScript scriptReissueAsset = GetScriptForDestination(destination);
@@ -1126,9 +1128,10 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
                     CTxDestination ownerChangeDestination;
                     uint256 ownerChangeProgram;
+                    int ownerChangeVersion = 2;
                     if (fHasOwnerChange)
                         ownerChangeDestination = decodeAssetChange(
-                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram);
+                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram, ownerChangeVersion);
 
                     UniValue ipfs_hash = "";
                     if (has_ipfs.get_int() == 1) {
@@ -1175,7 +1178,7 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     CAssetTransfer transfer_owner(strAssetName.substr(1, strAssetName.size()) + OWNER_TAG, OWNER_ASSET_AMOUNT);
                     transfer_owner.ConstructTransaction(owner_asset_transfer_script);
                     if (pqAssetsActive && fHasOwnerChange)
-                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram);
+                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram, ownerChangeVersion);
 
                     // Construct the verifier string script
                     CScript verifier_string_script;
@@ -1256,9 +1259,10 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
                     CTxDestination ownerChangeDestination;
                     uint256 ownerChangeProgram;
+                    int ownerChangeVersion = 2;
                     if (fHasOwnerChange)
                         ownerChangeDestination = decodeAssetChange(
-                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram);
+                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram, ownerChangeVersion);
 
                     std::string strAssetName = asset_name.get_str();
 
@@ -1299,7 +1303,7 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     CAssetTransfer transfer_owner(RestrictedNameToOwnerName(asset_name.get_str()), OWNER_ASSET_AMOUNT);
                     transfer_owner.ConstructTransaction(owner_asset_transfer_script);
                     if (pqAssetsActive && fHasOwnerChange)
-                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram);
+                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram, ownerChangeVersion);
 
                     // Create the scripts for the reissued assets
                     CScript scriptReissueAsset = GetScriptForDestination(destination);
@@ -1371,9 +1375,10 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
                     CTxDestination rootChangeDestination;
                     uint256 rootChangeProgram;
+                    int rootChangeVersion = 2;
                     if (fHasRootChange)
                         rootChangeDestination = decodeAssetChange(
-                            root_change_address.get_str(), "root_change_address", rootChangeProgram);
+                            root_change_address.get_str(), "root_change_address", rootChangeProgram, rootChangeVersion);
 
                     CAmount nAmount = AmountFromValue(asset_quantity);
                     if (nAmount < QUALIFIER_ASSET_MIN_AMOUNT || nAmount > QUALIFIER_ASSET_MAX_AMOUNT)
@@ -1414,7 +1419,7 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                         CAssetTransfer transfer_root(GetParentName(strAssetName), changeQty);
                         transfer_root.ConstructTransaction(root_asset_transfer_script);
                         if (pqAssetsActive && fHasRootChange)
-                            tagAssetScript(root_asset_transfer_script, rootChangeProgram);
+                            tagAssetScript(root_asset_transfer_script, rootChangeProgram, rootChangeVersion);
                     }
 
                     // Create the CTxOut for each script we need to issue
@@ -1559,7 +1564,7 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                             continue;
                         uint256 existingProgram;
                         if (!GetPQAssetProgram(outputScript, existingProgram))
-                            tagAssetScript(outputScript, assetProgram);
+                            tagAssetScript(outputScript, assetProgram, assetHolderVersion);
                         else if (!IsPQOnlyAssetScript(outputScript, existingProgram))
                             throw JSONRPCError(RPC_INVALID_PARAMETER,
                                 "Active PQ asset output must use the canonical PQ-only script");

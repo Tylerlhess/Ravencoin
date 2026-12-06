@@ -1871,7 +1871,11 @@ bool VerifyScript(const CScript &scriptSig, const CScript &scriptPubKey, const C
         // would be possible, which is not a softfork (and P2SH should be one).
         assert((flags & SCRIPT_VERIFY_P2SH) != 0);
         assert((flags & SCRIPT_VERIFY_WITNESS) != 0);
-        if (stack.size() != 1)
+        // RIP-25: an asset held by a P2AH (OP_1 OP_4 form) is spent with its preimage
+        // as the only scriptSig push, and the script leaves that item under its own
+        // true value. CheckTxAssetAuthInputs consumes it. CLEANSTACK is policy only.
+        const bool fHeldByP2AH = stack.size() == 2 && scriptPubKey.IsP2AHHeldAssetScript();
+        if (stack.size() != 1 && !fHeldByP2AH)
         {
             return set_error(serror, SCRIPT_ERR_CLEANSTACK);
         }
