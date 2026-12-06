@@ -228,6 +228,7 @@ public:
     bool operator()(const CAssetAuthID& id) const { return addr->Set(id); }
     bool operator()(const CNoDestination& no) const { return false; }
     bool operator()(const WitnessV2PQDestination&) const { return false; } // PQ uses bech32m, not base58
+    bool operator()(const WitnessV3PQScriptDestination&) const { return false; } // bech32m as well
 };
 
 } // namespace
@@ -378,6 +379,14 @@ std::string EncodeDestination(const CTxDestination& dest)
         ConvertBits<8, 5, true>(data5, data8);
         return bech32::Encode(bech32::BECH32M, GetParams().Bech32PQHrp(), data5);
     }
+    // RIP-25 witness v3 PQ script hash: bech32m with witness version 3
+    if (const WitnessV3PQScriptDestination* scriptDest = boost::get<WitnessV3PQScriptDestination>(&dest)) {
+        std::vector<uint8_t> data8(scriptDest->scriptHash.begin(), scriptDest->scriptHash.end());
+        std::vector<uint8_t> data5;
+        data5.push_back(3); // witness version 3
+        ConvertBits<8, 5, true>(data5, data8);
+        return bech32::Encode(bech32::BECH32M, GetParams().Bech32PQHrp(), data5);
+    }
 
     CRavenAddress addr(dest);
     if (!addr.IsValid()) return "";
@@ -392,13 +401,15 @@ CTxDestination DecodeDestination(const std::string& str)
         // Check HRP matches current network
         if (bech.hrp == GetParams().Bech32PQHrp()) {
             int version = bech.data[0]; // witness version
-            if (version == 2) {
+            if (version == 2 || version == 3) {
                 std::vector<uint8_t> data5(bech.data.begin() + 1, bech.data.end());
                 std::vector<uint8_t> data8;
                 if (ConvertBits<5, 8, false>(data8, data5) && data8.size() == 32) {
                     uint256 wp;
                     memcpy(wp.begin(), data8.data(), 32);
-                    return WitnessV2PQDestination(wp);
+                    if (version == 2)
+                        return WitnessV2PQDestination(wp);
+                    return WitnessV3PQScriptDestination(wp);
                 }
             }
         }
@@ -452,7 +463,7 @@ bool IsValidDestinationString(const std::string& str, const CChainParams& params
     // Check bech32m first
     bech32::DecodeResult bech = bech32::Decode(str);
     if (bech.encoding == bech32::BECH32M && !bech.data.empty()) {
-        if (bech.hrp == params.Bech32PQHrp() && bech.data[0] == 2) {
+        if (bech.hrp == params.Bech32PQHrp() && (bech.data[0] == 2 || bech.data[0] == 3)) {
             std::vector<uint8_t> data5(bech.data.begin() + 1, bech.data.end());
             std::vector<uint8_t> data8;
             return ConvertBits<5, 8, false>(data8, data5) && data8.size() == 32;

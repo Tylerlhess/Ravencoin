@@ -134,11 +134,43 @@ static inline int64_t GetPQWitnessInputDiscount(const CTxIn& txin)
     return pqBytes * (PQ_WITNESS_SCALE_FACTOR - WITNESS_SCALE_FACTOR) / PQ_WITNESS_SCALE_FACTOR;
 }
 
+/**
+ * RIP-25 witness v3: the 8x discount applies only to post-quantum material:
+ * 2421-byte ML-DSA-44 signatures (2420 + sighash byte) in the witness stack
+ * and 1312-byte ML-DSA-44 public keys pushed inside the witness script.
+ * Other witness bytes are charged normally, so data cannot ride the discount.
+ * The pattern cannot occur in v0 (items <= 520 bytes) or v2 (exactly 2 items).
+ */
+static inline int64_t GetPQScriptWitnessInputDiscount(const CTxIn& txin)
+{
+    const auto& stack = txin.scriptWitness.stack;
+    if (stack.size() < 2)
+        return 0;
+    int64_t pqBytes = 0;
+    for (size_t i = 0; i + 1 < stack.size(); ++i) {
+        if (stack[i].size() == 2421)
+            pqBytes += 2421;
+    }
+    const CScript witnessScript(stack.back().begin(), stack.back().end());
+    CScript::const_iterator pc = witnessScript.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    while (pc < witnessScript.end()) {
+        if (!witnessScript.GetOp(pc, opcode, data))
+            break;
+        if (data.size() == 1312)
+            pqBytes += 1312;
+    }
+    return pqBytes * (PQ_WITNESS_SCALE_FACTOR - WITNESS_SCALE_FACTOR) / PQ_WITNESS_SCALE_FACTOR;
+}
+
 static inline int64_t GetPQWitnessDiscount(const CTransaction& tx)
 {
     int64_t discount = 0;
-    for (const auto& txin : tx.vin)
-        discount += GetPQWitnessInputDiscount(txin);
+    for (const auto& txin : tx.vin) {
+        const int64_t v2 = GetPQWitnessInputDiscount(txin);
+        discount += v2 ? v2 : GetPQScriptWitnessInputDiscount(txin);
+    }
     return discount;
 }
 

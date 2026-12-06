@@ -189,6 +189,15 @@ public:
         return obj;
     }
 
+    UniValue operator()(const WitnessV3PQScriptDestination &dest) const {
+        UniValue obj(UniValue::VOBJ);
+        obj.push_back(Pair("isscript", true));
+        obj.push_back(Pair("ispqscript", true));
+        obj.push_back(Pair("witness_version", 3));
+        obj.push_back(Pair("witness_program", dest.scriptHash.GetHex()));
+        return obj;
+    }
+
     UniValue operator()(const CAssetAuthID &assetAuthID) const {
         UniValue obj(UniValue::VOBJ);
         obj.push_back(Pair("isscript", false));

@@ -328,6 +328,7 @@ public:
 
     void operator()(const CNoDestination &none) {}
     void operator()(const WitnessV2PQDestination &dest) {}
+    void operator()(const WitnessV3PQScriptDestination &dest) {}
 };
 
 const CWalletTx* CWallet::GetWalletTx(const uint256& hash) const

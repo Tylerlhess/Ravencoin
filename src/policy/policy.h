@@ -85,6 +85,8 @@ bool IsDust(const CTxOut& txout, const CFeeRate& dustRelayFee);
 bool IsStandard(const CScript& scriptPubKey, txnouttype& whichType, const bool witnessEnabled = false);
 
 /** RIP-25 policy predicates shared by admission and reorg cleanup. */
+/** RIP-25 v3: at most this many witness items besides the witness script are standard. */
+static const unsigned int MAX_STANDARD_PQ_SCRIPT_STACK_ITEMS = 100;
 bool IsPQWitnessV2Program(const CScript& scriptPubKey);
 bool HasPQWitnessV2Output(const CTransaction& tx);
 bool HasPQOnlyAssetOutput(const CTransaction& tx);

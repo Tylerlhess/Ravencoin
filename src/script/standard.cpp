@@ -35,6 +35,7 @@ const char* GetTxnOutputType(txnouttype t)
     case TX_WITNESS_V0_KEYHASH: return "witness_v0_keyhash";
     case TX_WITNESS_V0_SCRIPTHASH: return "witness_v0_scripthash";
     case TX_WITNESS_V2_PQ_KEYHASH: return "witness_v2_pq_keyhash";
+    case TX_WITNESS_V3_PQ_SCRIPTHASH: return "witness_v3_pq_scripthash";
 
     /** RVN START */
     case TX_NEW_ASSET: return ASSET_NEW_STRING;
@@ -112,6 +113,12 @@ bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, std::vector<std::v
         // RIP-25: Witness v2 programs are 32-byte hashes of hybrid PQ keys
         if (witnessversion == 2 && witnessprogram.size() == 32) {
             typeRet = TX_WITNESS_V2_PQ_KEYHASH;
+            vSolutionsRet.push_back(witnessprogram);
+            return true;
+        }
+        // RIP-25: witness v3 programs are SHA256 of a post-quantum witness script
+        if (witnessversion == 3 && witnessprogram.size() == 32) {
+            typeRet = TX_WITNESS_V3_PQ_SCRIPTHASH;
             vSolutionsRet.push_back(witnessprogram);
             return true;
         }
@@ -276,6 +283,11 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
         memcpy(wp.begin(), vSolutions[0].data(), 32);
         addressRet = WitnessV2PQDestination(wp);
         return true;
+    } else if (whichType == TX_WITNESS_V3_PQ_SCRIPTHASH) {
+        uint256 sh;
+        memcpy(sh.begin(), vSolutions[0].data(), 32);
+        addressRet = WitnessV3PQScriptDestination(sh);
+        return true;
     }
      /** RVN END */
     // Multisig txns have more than one address...
@@ -359,6 +371,12 @@ public:
         *script << OP_DUP << OP_HASH160 << ToByteVector(assetAuthID) << OP_EQUAL << OP_NIP;
         return true;
     }
+
+    bool operator()(const WitnessV3PQScriptDestination &dest) const {
+        script->clear();
+        *script << OP_3 << ToByteVector(dest.scriptHash);
+        return true;
+    }
 };
 } // namespace
 
@@ -389,6 +407,11 @@ namespace
         }
 
         bool operator()(const WitnessV2PQDestination &) const {
+            script->clear();
+            return false;
+        }
+
+        bool operator()(const WitnessV3PQScriptDestination &) const {
             script->clear();
             return false;
         }
@@ -513,6 +536,15 @@ CScript GetScriptForWitnessV2PQ(const uint256& witnessProgram)
 {
     CScript ret;
     ret << OP_2 << ToByteVector(witnessProgram);
+    return ret;
+}
+
+CScript GetScriptForWitnessV3PQScript(const CScript& witnessScript)
+{
+    uint256 hash;
+    CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(hash.begin());
+    CScript ret;
+    ret << OP_3 << ToByteVector(hash);
     return ret;
 }
 

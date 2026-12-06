@@ -35,6 +35,11 @@ static const int MAX_PUBKEYS_PER_MULTISIG = 20;
 // Maximum script length in bytes
 static const int MAX_SCRIPT_SIZE = 10000;
 
+// RIP-25 witness v3 (post-quantum script hash): the witness script may be
+// larger than MAX_SCRIPT_SIZE so that m-of-n scripts can carry inline
+// 1312-byte ML-DSA-44 public keys (15-of-15 is about 19.7 KB).
+static const int MAX_PQ_WITNESS_SCRIPT_SIZE = 25600;
+
 // Maximum number of values on script interpreter stack
 static const int MAX_STACK_SIZE = 1000;
 

@@ -2551,14 +2551,25 @@ static bool IsPQWitnessV2Prevout(const CScript& scriptPubKey)
            witnessVersion == 2 && witnessProgram.size() == 32;
 }
 
+static bool IsPQWitnessV3Prevout(const CScript& scriptPubKey)
+{
+    int witnessVersion = -1;
+    std::vector<unsigned char> witnessProgram;
+    return scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 3 && witnessProgram.size() == 32;
+}
+
 static int64_t GetContextualPQWitnessDiscount(const CTransaction& tx, const CCoinsViewCache& view)
 {
     int64_t discount = 0;
     for (const auto& txin : tx.vin) {
         const Coin& coin = view.AccessCoin(txin.prevout);
-        if (coin.IsSpent() || !IsPQWitnessV2Prevout(coin.out.scriptPubKey))
+        if (coin.IsSpent())
             continue;
-        discount += GetPQWitnessInputDiscount(txin);
+        if (IsPQWitnessV2Prevout(coin.out.scriptPubKey))
+            discount += GetPQWitnessInputDiscount(txin);
+        else if (IsPQWitnessV3Prevout(coin.out.scriptPubKey))
+            discount += GetPQScriptWitnessInputDiscount(txin);
     }
     return discount;
 }

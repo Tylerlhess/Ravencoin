@@ -74,6 +74,7 @@ RAVEN_TESTS =\
   test/pmt_tests.cpp \
   test/pqkey_tests.cpp \
   test/pqkey_hardening_tests.cpp \
+  test/pqscript_tests.cpp \
   test/policyestimator_tests.cpp \
   test/pow_tests.cpp \
   test/prevector_tests.cpp \

@@ -259,6 +259,42 @@ bool static CheckPubKeyEncoding(const valtype &vchPubKey, unsigned int flags, co
     return true;
 }
 
+/**
+ * RIP-25 witness v3: signatures are an ML-DSA-44 signature (2420 bytes)
+ * followed by one sighash byte, and public keys are 1312-byte ML-DSA-44 keys.
+ * No ECDSA keys are accepted inside a v3 script. An empty signature is allowed
+ * so that CHECK(MULTI)SIG can fail cleanly (NULLFAIL still applies).
+ */
+bool static CheckPQScriptSigEncoding(const valtype &vchSig, unsigned int flags, ScriptError *serror)
+{
+    if (vchSig.empty())
+        return true;
+    if (vchSig.size() != mldsa::SIGNATURE_BYTES + 1)
+        return set_error(serror, SCRIPT_ERR_PQ_SIGNATURE_SIZE);
+    const unsigned char nHashType = vchSig.back();
+    const unsigned char nBase = nHashType & ~SIGHASH_ANYONECANPAY;
+    if (nBase < SIGHASH_ALL || nBase > SIGHASH_SINGLE)
+        return set_error(serror, SCRIPT_ERR_SIG_HASHTYPE);
+    if ((flags & SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL) != 0 && nHashType != SIGHASH_ALL)
+        return set_error(serror, SCRIPT_ERR_SIG_HASHTYPE);
+    return true;
+}
+
+bool static CheckPQScriptPubKeyEncoding(const valtype &vchPubKey, ScriptError *serror)
+{
+    if (vchPubKey.size() != mldsa::PUBLICKEY_BYTES)
+        return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_SIZE);
+    return true;
+}
+
+bool static CheckSigAndKeyEncoding(const valtype &vchSig, const valtype &vchPubKey, unsigned int flags,
+                                   const SigVersion &sigversion, ScriptError *serror)
+{
+    if (sigversion == SIGVERSION_WITNESS_V3_PQ)
+        return CheckPQScriptSigEncoding(vchSig, flags, serror) && CheckPQScriptPubKeyEncoding(vchPubKey, serror);
+    return CheckSignatureEncoding(vchSig, flags, serror) && CheckPubKeyEncoding(vchPubKey, flags, sigversion, serror);
+}
+
 bool static CheckMinimalPush(const valtype &data, opcodetype opcode)
 {
     if (data.size() == 0)
@@ -312,7 +348,10 @@ bool EvalScript(std::vector<std::vector<unsigned char> > &stack, const CScript &
     std::vector<bool> vfExec;
     std::vector<valtype> altstack;
     set_error(serror, SCRIPT_ERR_UNKNOWN_ERROR);
-    if (script.size() > MAX_SCRIPT_SIZE)
+    const bool fPQScript = sigversion == SIGVERSION_WITNESS_V3_PQ;
+    const size_t nMaxScriptSize = fPQScript ? MAX_PQ_WITNESS_SCRIPT_SIZE : MAX_SCRIPT_SIZE;
+    const size_t nMaxElementSize = fPQScript ? MAX_PQ_WITNESS_ELEMENT_SIZE : MAX_SCRIPT_ELEMENT_SIZE;
+    if (script.size() > nMaxScriptSize)
         return set_error(serror, SCRIPT_ERR_SCRIPT_SIZE);
     int nOpCount = 0;
     bool fRequireMinimal = (flags & SCRIPT_VERIFY_MINIMALDATA) != 0;
@@ -328,7 +367,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> > &stack, const CScript &
             //
             if (!script.GetOp(pc, opcode, vchPushValue))
                 return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
-            if (vchPushValue.size() > MAX_SCRIPT_ELEMENT_SIZE)
+            if (vchPushValue.size() > nMaxElementSize)
                 return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
 
             // Note how OP_RESERVED does not count towards the opcode limit.
@@ -986,8 +1025,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> > &stack, const CScript &
                             scriptCode.FindAndDelete(CScript(vchSig));
                         }
 
-                        if (!CheckSignatureEncoding(vchSig, flags, serror) ||
-                            !CheckPubKeyEncoding(vchPubKey, flags, sigversion, serror))
+                        if (!CheckSigAndKeyEncoding(vchSig, vchPubKey, flags, sigversion, serror))
                         {
                             //serror is set
                             return false;
@@ -1063,8 +1101,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> > &stack, const CScript &
                             // Note how this makes the exact order of pubkey/signature evaluation
                             // distinguishable by CHECKMULTISIG NOT if the STRICTENC flag is set.
                             // See the script_(in)valid tests for details.
-                            if (!CheckSignatureEncoding(vchSig, flags, serror) ||
-                                !CheckPubKeyEncoding(vchPubKey, flags, sigversion, serror))
+                            if (!CheckSigAndKeyEncoding(vchSig, vchPubKey, flags, sigversion, serror))
                             {
                                 // serror is set
                                 return false;
@@ -1303,7 +1340,8 @@ uint256 SignatureHash(const CScript &scriptCode, const CTransaction &txTo, unsig
 {
     assert(nIn < txTo.vin.size());
 
-    if (sigversion == SIGVERSION_WITNESS_V0 || sigversion == SIGVERSION_WITNESS_V2_PQ)
+    if (sigversion == SIGVERSION_WITNESS_V0 || sigversion == SIGVERSION_WITNESS_V2_PQ ||
+        sigversion == SIGVERSION_WITNESS_V3_PQ)
     {
         uint256 hashPrevouts;
         uint256 hashSequence;
@@ -1333,6 +1371,10 @@ uint256 SignatureHash(const CScript &scriptCode, const CTransaction &txTo, unsig
         }
 
         CHashWriter ss(SER_GETHASH, 0);
+        // RIP-25 v3 signatures are domain-separated from v0 and v2 digests so
+        // that no signature can be valid in more than one context.
+        if (sigversion == SIGVERSION_WITNESS_V3_PQ)
+            ss << std::string("RVN/RIP25/v3-script");
         // Version
         ss << txTo.nVersion;
         // Input prevouts/nSequence (none/all, depending on flags)
@@ -1400,6 +1442,24 @@ bool TransactionSignatureChecker::CheckSig(const std::vector<unsigned char> &vch
 
         // Verify ML-DSA-44 signature
         return mldsa::Verify(vchSigIn.data(), vchSigIn.size(),
+                             sighash.begin(), 32,
+                             pqSignatureContext.data(), pqSignatureContext.size(),
+                             vchPubKey.data());
+    }
+
+    // RIP-25 witness v3: ML-DSA-44 signature checked inside a script. The
+    // signature carries one sighash byte; the digest commits to the script.
+    if (sigversion == SIGVERSION_WITNESS_V3_PQ)
+    {
+        if (vchSigIn.size() != mldsa::SIGNATURE_BYTES + 1)
+            return false;
+        if (vchPubKey.size() != mldsa::PUBLICKEY_BYTES)
+            return false;
+        if (!Consensus::IsValidPQSignatureContext(pqSignatureContext))
+            return false;
+        const int nHashType = vchSigIn.back();
+        uint256 sighash = SignatureHash(scriptCode, *txTo, nIn, nHashType, amount, SIGVERSION_WITNESS_V3_PQ, this->txdata);
+        return mldsa::Verify(vchSigIn.data(), mldsa::SIGNATURE_BYTES,
                              sighash.begin(), 32,
                              pqSignatureContext.data(), pqSignatureContext.size(),
                              vchPubKey.data());
@@ -1508,6 +1568,8 @@ static bool VerifyWitnessProgram(const CScriptWitness &witness, int witversion, 
 {
     std::vector<std::vector<unsigned char> > stack;
     CScript scriptPubKey;
+    SigVersion execVersion = SIGVERSION_WITNESS_V0;
+    size_t nMaxWitnessItemSize = MAX_SCRIPT_ELEMENT_SIZE;
 
     if (witversion == 0)
     {
@@ -1612,6 +1674,34 @@ static bool VerifyWitnessProgram(const CScriptWitness &witness, int witversion, 
 
         return set_success(serror);
     }
+    else if (witversion == 3 && (flags & SCRIPT_VERIFY_PQ_HYBRID))
+    {
+        // RIP-25: witness version 3, post-quantum script hash.
+        // Program: SHA256(witnessScript), 32 bytes.
+        // Witness stack: [args..., witnessScript]. The script runs with
+        // SIGVERSION_WITNESS_V3_PQ, where CHECK(MULTI)SIG verifies ML-DSA-44
+        // signatures against 1312-byte keys and no ECDSA key is accepted.
+        if (program.size() != 32)
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WRONG_LENGTH);
+        if (witness.stack.size() == 0)
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
+        const std::vector<unsigned char>& witnessScript = witness.stack.back();
+        if (witnessScript.size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
+            return set_error(serror, SCRIPT_ERR_SCRIPT_SIZE);
+        scriptPubKey = CScript(witnessScript.begin(), witnessScript.end());
+        uint256 hashScript;
+        CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(hashScript.begin());
+        if (memcmp(hashScript.begin(), program.data(), 32))
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        static const size_t MAX_INITIAL_PQ_WITNESS_STACK =
+            MAX_STACK_SIZE + 2 * MAX_PUBKEYS_PER_MULTISIG + 3;
+        if (witness.stack.size() - 1 > MAX_INITIAL_PQ_WITNESS_STACK)
+            return set_error(serror, SCRIPT_ERR_STACK_SIZE);
+        stack = witness.stack.ToVector();
+        stack.pop_back();
+        execVersion = SIGVERSION_WITNESS_V3_PQ;
+        nMaxWitnessItemSize = MAX_PQ_WITNESS_ELEMENT_SIZE;
+    }
     else if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM)
     {
         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);
@@ -1622,14 +1712,14 @@ static bool VerifyWitnessProgram(const CScriptWitness &witness, int witversion, 
         return set_success(serror);
     }
 
-    // Disallow stack item size > MAX_SCRIPT_ELEMENT_SIZE in witness stack
+    // Disallow stack items above the element limit for this witness version
     for (unsigned int i = 0; i < stack.size(); i++)
     {
-        if (stack.at(i).size() > MAX_SCRIPT_ELEMENT_SIZE)
+        if (stack.at(i).size() > nMaxWitnessItemSize)
             return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
     }
 
-    if (!EvalScript(stack, scriptPubKey, flags, checker, SIGVERSION_WITNESS_V0, serror))
+    if (!EvalScript(stack, scriptPubKey, flags, checker, execVersion, serror))
     {
         return false;
     }
@@ -1799,6 +1889,13 @@ size_t static WitnessSigOps(int witversion, const std::vector<unsigned char> &wi
     if (witversion == 2 && witprogram.size() == 32 && (flags & SCRIPT_VERIFY_PQ_HYBRID))
     {
         return PQ_WITNESS_V2_SIGOPS_COST;
+    }
+
+    // RIP-25 v3: every ML-DSA check in the script costs as much as a v2 spend.
+    if (witversion == 3 && witprogram.size() == 32 && (flags & SCRIPT_VERIFY_PQ_HYBRID) && witness.stack.size() > 0)
+    {
+        CScript subscript(witness.stack.back().begin(), witness.stack.back().end());
+        return subscript.GetSigOpCount(true) * PQ_WITNESS_V2_SIGOPS_COST;
     }
 
     // Future flags may be implemented here.

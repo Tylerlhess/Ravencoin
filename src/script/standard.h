@@ -84,6 +84,7 @@ enum txnouttype
     TX_ISSUE_MINEABLE = 13,
     TX_REISSUE_MINEABLE = 14,
     TX_ASSET_AUTH = 15, //!< pay-to-asset-hash (P2AH): spendable by moving committed owner assets
+    TX_WITNESS_V3_PQ_SCRIPTHASH = 16, //!< RIP-25: witness v3, SHA256 of a post-quantum witness script
     /** RVN END */
 };
 
@@ -105,6 +106,18 @@ public:
     friend bool operator<(const WitnessV2PQDestination& a, const WitnessV2PQDestination& b) { return a.witnessProgram < b.witnessProgram; }
 };
 
+/** RIP-25: witness v3 PQ script-hash destination: SHA256 of the witness script */
+class WitnessV3PQScriptDestination {
+public:
+    uint256 scriptHash;
+
+    WitnessV3PQScriptDestination() : scriptHash() {}
+    WitnessV3PQScriptDestination(const uint256& h) : scriptHash(h) {}
+
+    friend bool operator==(const WitnessV3PQScriptDestination& a, const WitnessV3PQScriptDestination& b) { return a.scriptHash == b.scriptHash; }
+    friend bool operator<(const WitnessV3PQScriptDestination& a, const WitnessV3PQScriptDestination& b) { return a.scriptHash < b.scriptHash; }
+};
+
 /**
  * A txout script template with a specific destination. It is either:
  *  * CNoDestination: no destination set
@@ -113,7 +126,7 @@ public:
  *  * CAssetAuthID: TX_ASSET_AUTH (P2AH) destination
  *  A CTxDestination is the internal data type encoded in a ravencoin address
  */
-typedef boost::variant<CNoDestination, CKeyID, CScriptID, WitnessV2PQDestination, CAssetAuthID> CTxDestination;
+typedef boost::variant<CNoDestination, CKeyID, CScriptID, WitnessV2PQDestination, CAssetAuthID, WitnessV3PQScriptDestination> CTxDestination;
 
 /** Check whether a CTxDestination is a CNoDestination. */
 bool IsValidDestination(const CTxDestination& dest);
@@ -208,5 +221,7 @@ CScript GetScriptForWitness(const CScript& redeemscript);
 
 /** RIP-25: Generate a witness v2 scriptPubKey for a PQ witness program (32 bytes) */
 CScript GetScriptForWitnessV2PQ(const uint256& witnessProgram);
+/** RIP-25: witness v3 output OP_3 <SHA256(witnessScript)> */
+CScript GetScriptForWitnessV3PQScript(const CScript& witnessScript);
 
 #endif // RAVEN_SCRIPT_STANDARD_H

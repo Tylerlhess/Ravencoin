@@ -140,6 +140,7 @@ enum SigVersion
     SIGVERSION_BASE = 0,
     SIGVERSION_WITNESS_V0 = 1,
     SIGVERSION_WITNESS_V2_PQ = 2, // RIP-25: Post-quantum hybrid signatures
+    SIGVERSION_WITNESS_V3_PQ = 3, // RIP-25: post-quantum script hash (ML-DSA-44 checks inside the script)
 };
 
 uint256 SignatureHash(const CScript &scriptCode, const CTransaction &txTo, unsigned int nIn, int nHashType, const CAmount &amount, SigVersion sigversion, const PrecomputedTransactionData *cache = nullptr);

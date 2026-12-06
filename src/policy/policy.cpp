@@ -40,8 +40,9 @@ CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFeeIn)
     std::vector<unsigned char> witnessprogram;
 
     if (txout.scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram)) {
-        if (witnessversion == 2) {
-            // RIP-25: PQ witness v2 inputs: ML-DSA sig (2420) + ML-DSA pk (1312) = 3732 bytes
+        if (witnessversion == 2 || witnessversion == 3) {
+            // RIP-25: PQ witness v2 inputs: ML-DSA sig (2420) + ML-DSA pk (1312) = 3732 bytes;
+            // a single-key v3 spend carries about the same (sig + key inside the script)
             // Apply PQ witness discount (1/8 weight)
             nSize += (32 + 4 + 1 + (3732 / PQ_WITNESS_SCALE_FACTOR) + 4);
         } else {
@@ -65,12 +66,14 @@ bool IsDust(const CTxOut& txout, const CFeeRate& dustRelayFeeIn)
         return (txout.nValue < GetDustThreshold(txout, dustRelayFeeIn));
 }
 
+// RIP-25 witness programs governed by bit 12: v2 (PQ key) and v3 (PQ script hash).
+// Callers use this for activation gating and rollback cleanup, so both versions count.
 bool IsPQWitnessV2Program(const CScript& scriptPubKey)
 {
     int witnessVersion = -1;
     std::vector<unsigned char> witnessProgram;
     return scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
-           witnessVersion == 2 && witnessProgram.size() == 32;
+           (witnessVersion == 2 || witnessVersion == 3) && witnessProgram.size() == 32;
 }
 
 bool HasPQWitnessV2Output(const CTransaction& tx)
@@ -140,7 +143,7 @@ bool IsStandard(const CScript& scriptPubKey, txnouttype& whichType, const bool w
         return false;
     else if (!witnessEnabled && (whichType == TX_WITNESS_V0_KEYHASH || whichType == TX_WITNESS_V0_SCRIPTHASH))
         return false;
-    else if (whichType == TX_WITNESS_V2_PQ_KEYHASH)
+    else if (whichType == TX_WITNESS_V2_PQ_KEYHASH || whichType == TX_WITNESS_V3_PQ_SCRIPTHASH)
         return true; // RIP-25: structurally standard; activation relay policy is enforced in validation.cpp
     // Pay-to-asset-hash (P2AH) outputs are only standard once the deployment is active
     else if (whichType == TX_ASSET_AUTH && !AreAssetAuthDeployed())
@@ -346,6 +349,19 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
             // Each element must be within the PQ witness element size limit
             for (unsigned int j = 0; j < tx.vin[i].scriptWitness.stack.size(); j++) {
                 if (tx.vin[i].scriptWitness.stack[j].size() > MAX_PQ_WITNESS_ELEMENT_SIZE)
+                    return false;
+            }
+        }
+
+        // RIP-25: witness v3 PQ script-hash standard limits
+        if (witnessversion == 3 && witnessprogram.size() == 32) {
+            const auto& stack = tx.vin[i].scriptWitness.stack;
+            if (stack.empty() || stack.back().size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
+                return false;
+            if (stack.size() - 1 > MAX_STANDARD_PQ_SCRIPT_STACK_ITEMS)
+                return false;
+            for (unsigned int j = 0; j + 1 < stack.size(); j++) {
+                if (stack[j].size() > MAX_PQ_WITNESS_ELEMENT_SIZE)
                     return false;
             }
         }

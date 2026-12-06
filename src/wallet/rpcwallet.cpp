@@ -1552,6 +1552,7 @@ public:
         return false;
     }
     bool operator()(const WitnessV2PQDestination &dest) const { return false; }
+    bool operator()(const WitnessV3PQScriptDestination &dest) const { return false; }
 
     bool operator()(const CAssetAuthID &assetAuthID) {
         // P2AH addresses cannot be wrapped in witness scripts
