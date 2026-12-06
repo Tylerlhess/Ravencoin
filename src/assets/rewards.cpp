@@ -18,6 +18,8 @@
 #include "assets/rewards.h"
 #include "assetsnapshotdb.h"
 #include "wallet/wallet.h"
+#include "txdb.h"
+#include "assets/assets.h"
 
 std::map<uint256, CRewardSnapshot> mapRewardSnapshots;
 #ifdef ENABLE_WALLET
@@ -286,6 +288,42 @@ void DistributeRewardSnapshot(CWallet * p_wallet, const CRewardSnapshot& p_rewar
     }
 }
 
+/**
+ * Holders whose assets sit in PQ-only outputs are recorded in the snapshot
+ * under their assetID: the P2PKH encoding of Hash160(program), which no key
+ * can spend. Paying that address burns the payout. Recover each holder's
+ * witness-v2 program from the UTXO set (their PQ-only asset outputs carry it,
+ * and so do their native witness-v2 anchor coins) so payouts can go to the
+ * holder's PQ address (RVN) or PQ-only asset descriptor (assets).
+ * Addresses not found here keep the legacy P2PKH payout.
+ */
+static std::map<CKeyID, uint256> CollectPQHolderPrograms()
+{
+    std::map<CKeyID, uint256> programs;
+    FlushStateToDisk();
+    std::unique_ptr<CCoinsViewCursor> pcursor(pcoinsdbview->Cursor());
+    while (pcursor->Valid()) {
+        COutPoint key;
+        Coin coin;
+        if (pcursor->GetKey(key) && pcursor->GetValue(coin)) {
+            const CScript& script = coin.out.scriptPubKey;
+            uint256 program;
+            if (IsPQOnlyAssetScript(script, program)) {
+                // OP_1 OP_1 <20-byte assetID> OP_DROP OP_DROP ...
+                programs[CKeyID(uint160(std::vector<unsigned char>(script.begin() + 3, script.begin() + 23)))] = program;
+            } else {
+                CTxDestination dest;
+                if (ExtractDestination(script, dest)) {
+                    if (const WitnessV2PQDestination* pq = boost::get<WitnessV2PQDestination>(&dest))
+                        programs[CKeyID(Hash160(pq->witnessProgram.begin(), pq->witnessProgram.end()))] = pq->witnessProgram;
+                }
+            }
+        }
+        pcursor->Next();
+    }
+    return programs;
+}
+
 bool BuildTransaction(
         CWallet * const p_walletPtr, const CRewardSnapshot& p_rewardSnapshot,
         const std::vector<OwnerAndAmount> & p_pendingPayments,const int& start,
@@ -337,6 +375,8 @@ bool BuildTransaction(
 
 
     //  Handle payouts using RVN differently from those using an asset
+    const std::map<CKeyID, uint256> pqPrograms = CollectPQHolderPrograms();
+
     if (p_rewardSnapshot.strDistributionAsset == "RVN") {
         // Check amount
         CAmount curBalance = p_walletPtr->GetBalance();
@@ -354,8 +394,14 @@ bool BuildTransaction(
         for (int i = start; i < (int)p_pendingPayments.size() && i < stop; i++) {
             expectedCount++;
 
-            // Parse Raven address (already validated during ownership snapshot creation)
+            // Parse Raven address (already validated during ownership snapshot creation).
+            // A PQ-only holder's assetID has no key: pay its witness-v2 program instead.
             CTxDestination dest = DecodeDestination(p_pendingPayments[i].address);
+            if (const CKeyID* keyID = boost::get<CKeyID>(&dest)) {
+                auto it = pqPrograms.find(*keyID);
+                if (it != pqPrograms.end())
+                    dest = WitnessV2PQDestination(it->second);
+            }
             CScript scriptPubKey = GetScriptForDestination(dest);
             CRecipient recipient = {scriptPubKey, p_pendingPayments[i].amount, false};
             vDestinations.emplace_back(recipient);
@@ -409,8 +455,16 @@ bool BuildTransaction(
         for (int i = start; i < (int)p_pendingPayments.size() && i < stop; i++) {
             expectedCount++;
 
+            // A PQ-only holder must receive assets at its PQ-only descriptor.
+            std::string strDestination = p_pendingPayments[i].address;
+            CTxDestination holderDest = DecodeDestination(strDestination);
+            if (const CKeyID* keyID = boost::get<CKeyID>(&holderDest)) {
+                auto it = pqPrograms.find(*keyID);
+                if (it != pqPrograms.end())
+                    strDestination = EncodePQAssetDestination(*keyID, it->second);
+            }
             vDestinations.emplace_back(std::make_pair(
-                    CAssetTransfer(p_rewardSnapshot.strDistributionAsset, p_pendingPayments[i].amount, DecodeAssetData(""), 0), p_pendingPayments[i].address));
+                    CAssetTransfer(p_rewardSnapshot.strDistributionAsset, p_pendingPayments[i].amount, DecodeAssetData(""), 0), strDestination));
 
             nTotalAssetAmount += p_pendingPayments[i].amount;
             actualCount++;
