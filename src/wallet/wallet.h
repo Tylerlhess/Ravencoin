@@ -1012,6 +1012,13 @@ public:
     std::vector<std::string> GetOwnedPQAssetDestinations() const;
     //! Recognize a synthetic PQ-only asset identifier in this wallet's destination data.
     bool IsPQOnlyAssetID(const CTxDestination& dest) const;
+    //! True if dest is Hash160 of a PQ key, PQ script or P2AH this wallet knows: a holder
+    //! ID that looks like a P2PKH address, has no private key, and burns any RVN paid to it.
+    bool IsOwnAssetID(const CTxDestination& dest) const;
+    //! Fails if a transaction with these outputs would put an owner token at a P2AH whose
+    //! preimage, known to this wallet, can't be satisfied without that token, or would pay
+    //! RVN to an own asset ID.
+    bool CheckOutputsNotLost(const std::vector<CTxOut>& vout, std::string& strFailReason) const;
 
     //! Adds a watch-only address to the store, and saves it to disk.
     bool AddWatchOnly(const CScript& dest, int64_t nCreateTime);

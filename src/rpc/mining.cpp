@@ -26,6 +26,9 @@
 #include "utilstrencodings.h"
 #include "validationinterface.h"
 #include "warnings.h"
+#ifdef ENABLE_WALLET
+#include "wallet/wallet.h"
+#endif
 
 #include <memory>
 #include <stdint.h>
@@ -198,6 +201,17 @@ UniValue generatetoaddress(const JSONRPCRequest& request)
     if (!IsValidDestination(destination)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address");
     }
+
+#ifdef ENABLE_WALLET
+    // An asset ID has no private key, so the block reward would be lost.
+    for (const CWalletRef& pwallet : vpwallets) {
+        if (pwallet->IsOwnAssetID(destination)) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, strprintf(
+                "%s is an asset ID of this wallet, not a payment address: it has no private key and the reward would be lost. Use the PQ address after the | in its asset destination",
+                EncodeDestination(destination)));
+        }
+    }
+#endif
 
     std::shared_ptr<CReserveScript> coinbaseScript = std::make_shared<CReserveScript>();
     coinbaseScript->reserveScript = GetScriptForDestination(destination);

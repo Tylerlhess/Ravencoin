@@ -474,7 +474,7 @@ UniValue issue(const JSONRPCRequest& request)
             "\nArguments:\n"
             "1. \"asset_name\"            (string, required) a unique name\n"
             "2. \"qty\"                   (numeric, optional, default=1) the number of units to be issued\n"
-            "3. \"to_address\"            (string), optional, default=\"\"), address asset will be sent to, if it is empty, address will be generated for you\n"
+            "3. \"to_address\"            (string), optional, default=\"\"), address asset will be sent to, if it is empty, address will be generated for you After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
             "4. \"change_address\"        (string), optional, default=\"\"), address the the rvn change will be sent to, if it is empty, change address will be generated for you\n"
             "5. \"units\"                 (integer, optional, default=0, min=0, max=8), the number of decimals precision for the asset (0 for whole units (\"1\"), 8 for max precision (\"1.00000000\")\n"
             "6. \"reissuable\"            (boolean, optional, default=true (false for unique assets)), whether future reissuance is allowed\n"
@@ -636,7 +636,7 @@ UniValue issueunique(const JSONRPCRequest& request)
                 "1. \"root_name\"             (string, required) name of the asset the unique asset(s) are being issued under\n"
                 "2. \"asset_tags\"            (array, required) the unique tag for each asset which is to be issued\n"
                 "3. \"ipfs_hashes\"           (array, optional) ipfs hashes or txid hashes corresponding to each supplied tag (should be same size as \"asset_tags\")\n"
-                "4. \"to_address\"            (string, optional, default=\"\"), address assets will be sent to, if it is empty, address will be generated for you\n"
+                "4. \"to_address\"            (string, optional, default=\"\"), address assets will be sent to, if it is empty, address will be generated for you After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
                 "5. \"change_address\"        (string, optional, default=\"\"), address the the rvn change will be sent to, if it is empty, change address will be generated for you\n"
 
                 "\nResult:\n"
@@ -877,6 +877,11 @@ UniValue getassetdata(const JSONRPCRequest& request)
         if (!currentActiveAssetCache->GetAssetMetaDataIfExists(asset_name, asset))
             return NullUniValue;
 
+        // A mineable asset's metadata stays at zero: its supply is what the schedule minted.
+        CMineableSchedule mineableSchedule;
+        if (IsMineableAssetName(asset_name) && pmineablecache && pmineablecache->ReadSchedule(asset_name, mineableSchedule))
+            asset.nAmount = mineableSchedule.nTotalMinted;
+
         result.push_back(Pair("name", asset.strName));
         result.push_back(Pair("amount", UnitValueFromAmount(asset.nAmount, asset.strName)));
         result.push_back(Pair("units", asset.units));
@@ -1104,6 +1109,9 @@ UniValue listaddressesbyasset(const JSONRPCRequest &request)
                 + AssetActivationWarning() +
                 "\nReturns a list of all address that own the given asset (with balances) (requires assetindex to be enabled)."
                 "\nOr returns the total size of how many address own the given asset"
+                "\nFor a protected asset holder (PQ key, PQ script or P2AH) the key is its 20-byte holder ID, Hash160 of the program, in P2PKH form."
+                "\nA holder ID is not a payment address: it has no private key and RVN paid to it is lost. It is the form tag and freeze RPCs take."
+                "\nFind the holder in the holder_id field of a decoded output."
 
                 "\nArguments:\n"
                 "1. \"asset_name\"               (string, required) name of asset\n"
@@ -1113,7 +1121,7 @@ UniValue listaddressesbyasset(const JSONRPCRequest &request)
 
                 "\nResult:\n"
                 "[ "
-                "  (address): balance,\n"
+                "  (address or holder ID): balance,\n"
                 "  ...\n"
                 "]\n"
 
@@ -1177,7 +1185,7 @@ UniValue transfer(const JSONRPCRequest& request)
                 "\nArguments:\n"
                 "1. \"asset_name\"               (string, required) name of asset\n"
                 "2. \"qty\"                      (numeric, required) number of assets you want to send to the address\n"
-                "3. \"to_address\"               (string, required) address to send the asset to\n"
+                "3. \"to_address\"               (string, required) address to send the asset to After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
                 "4. \"message\"                  (string, optional) Once RIP5 is voted in ipfs hash or txid hash to send along with the transfer\n"
                 "5. \"expire_time\"              (numeric, optional) UTC timestamp of when the message expires\n"
                 "6. \"change_address\"       (string, optional, default = \"\") the transactions RVN change will be sent to this address\n"
@@ -1670,7 +1678,7 @@ UniValue reissue(const JSONRPCRequest& request)
                 "\nArguments:\n"
                 "1. \"asset_name\"               (string, required) name of asset that is being reissued\n"
                 "2. \"qty\"                      (numeric, required) number of assets to reissue\n"
-                "3. \"to_address\"               (string, required) address to send the asset to\n"
+                "3. \"to_address\"               (string, required) address to send the asset to After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
                 "4. \"change_address\"           (string, optional) address that the change of the transaction will be sent to\n"
                 "5. \"reissuable\"               (boolean, optional, default=true), whether future reissuance is allowed\n"
                 "6. \"new_units\"                (numeric, optional, default=-1), the new units that will be associated with the asset\n"
@@ -1703,6 +1711,9 @@ UniValue reissue(const JSONRPCRequest& request)
     std::string changeAddress =  "";
     if (request.params.size() > 3)
         changeAddress = request.params[3].get_str();
+
+    if (!changeAddress.empty() && !IsValidDestination(DecodeDestination(changeAddress)))
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Change Address: Invalid Raven address: ") + changeAddress);
 
     bool reissuable = true;
     if (request.params.size() > 4) {
@@ -2299,6 +2310,20 @@ UniValue getverifierstring(const JSONRPCRequest& request)
     return verifier.verifier_string;
 }
 
+/** Tags and freezes are recorded against the holder ID. Answering "false" for the bare
+ *  PQ address of a tagged or frozen holder would mislead, so point at the ID instead. */
+static void RefuseBarePQHolder(const CTxDestination& dest, const std::string& address)
+{
+    const WitnessV2PQDestination* key = boost::get<WitnessV2PQDestination>(&dest);
+    const WitnessV3PQScriptDestination* script = boost::get<WitnessV3PQScriptDestination>(&dest);
+    if (!key && !script)
+        return;
+    const uint256& program = key ? key->witnessProgram : script->scriptHash;
+    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+        strprintf("%s is a bare PQ address. Tags and freezes are recorded against the holder ID: use %s",
+                  address, EncodeDestination(CKeyID(Hash160(program.begin(), program.end())))));
+}
+
 UniValue checkaddresstag(const JSONRPCRequest& request)
 {
     if (request.fHelp || !AreRestrictedAssetsDeployed() || request.params.size() != 2)
@@ -2308,8 +2333,8 @@ UniValue checkaddresstag(const JSONRPCRequest& request)
                 "\nChecks to see if an address has the given tag\n"
 
                 "\nArguments:\n"
-                "1. \"address\"          (string, required) the RVN address to search\n"
-                "1. \"tag_name\"         (string, required) the tag to search\n"
+                "1. \"address\"          (string, required) the RVN address, holder ID or P2AH to search. A bare PQ address is refused, because tags are recorded against the holder ID\n"
+                "2. \"tag_name\"         (string, required) the tag to search\n"
 
                 "\nResult:\n"
                 "\"true/false\", (boolean) If the address has the tag\n"
@@ -2336,6 +2361,7 @@ UniValue checkaddresstag(const JSONRPCRequest& request)
     CTxDestination dest = DecodeDestination(address);
     if (!IsValidDestination(dest))
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Not valid RVN address: ") + address);
+    RefuseBarePQHolder(dest, address);
 
     return passets->CheckForAddressQualifier(qualifier_name, address);
 }
@@ -2349,8 +2375,8 @@ UniValue checkaddressrestriction(const JSONRPCRequest& request)
                 "\nChecks to see if an address has been frozen by the given restricted asset\n"
 
                 "\nArguments:\n"
-                "1. \"address\"          (string, required) the RVN address to search\n"
-                "1. \"restricted_name\"   (string, required) the restricted asset to search\n"
+                "1. \"address\"          (string, required) the RVN address, holder ID or P2AH to search. A bare PQ address is refused, because freezes are recorded against the holder ID\n"
+                "2. \"restricted_name\"   (string, required) the restricted asset to search\n"
 
                 "\nResult:\n"
                 "\"true/false\", (boolean) If the address is frozen\n"
@@ -2376,6 +2402,7 @@ UniValue checkaddressrestriction(const JSONRPCRequest& request)
     CTxDestination dest = DecodeDestination(address);
     if (!IsValidDestination(dest))
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Not valid RVN address: ") + address);
+    RefuseBarePQHolder(dest, address);
 
     return passets->CheckForAddressRestriction(restricted_name, address);
 }
@@ -2431,7 +2458,7 @@ UniValue issuequalifierasset(const JSONRPCRequest& request)
                 "\nArguments:\n"
                 "1. \"asset_name\"            (string, required) a unique name\n"
                 "2. \"qty\"                   (numeric, optional, default=1) the number of units to be issued\n"
-                "3. \"to_address\"            (string), optional, default=\"\"), address asset will be sent to, if it is empty, address will be generated for you\n"
+                "3. \"to_address\"            (string), optional, default=\"\"), address asset will be sent to, if it is empty, address will be generated for you After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
                 "4. \"change_address\"        (string), optional, default=\"\"), address the the rvn change will be sent to, if it is empty, change address will be generated for you\n"
                 "5. \"has_ipfs\"              (boolean, optional, default=false), whether ipfs hash is going to be added to the asset\n"
                 "6. \"ipfs_hash\"             (string, optional but required if has_ipfs = 1), an ipfs hash or a txid hash once RIP5 is activated\n"
@@ -2574,7 +2601,7 @@ UniValue issuerestrictedasset(const JSONRPCRequest& request)
                 "1. \"asset_name\"            (string, required) a unique name, starts with '$', if '$' is not there it will be added automatically\n"
                 "2. \"qty\"                   (numeric, required) the quantity of the asset to be issued\n"
                 "3. \"verifier\"              (string, required) the verifier string that will be evaluated when restricted asset transfers are made\n"
-                "4. \"to_address\"            (string, required) address asset will be sent to, this address must meet the verifier string requirements\n"
+                "4. \"to_address\"            (string, required) address asset will be sent to, this address must meet the verifier string requirements After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
                 "5. \"change_address\"        (string, optional, default=\"\") address that the rvn change will be sent to, if it is empty, change address will be generated for you\n"
                 "6. \"units\"                 (integer, optional, default=0, min=0, max=8) the number of decimals precision for the asset (0 for whole units (\"1\"), 8 for max precision (\"1.00000000\")\n"
                 "7. \"reissuable\"            (boolean, optional, default=true (false for unique assets)) whether future reissuance is allowed\n"
@@ -2727,7 +2754,7 @@ UniValue reissuerestrictedasset(const JSONRPCRequest& request)
                 "\nArguments:\n"
                 "1. \"asset_name\"            (string, required) a unique name, starts with '$'\n"
                 "2. \"qty\"                   (numeric, required) the additional quantity of the asset to be issued\n"
-                "3. \"to_address\"            (string, required) address asset will be sent to, this address must meet the verifier string requirements\n"
+                "3. \"to_address\"            (string, required) address asset will be sent to, this address must meet the verifier string requirements After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
                 "4. \"change_verifier\"       (boolean, optional, default=false) if the verifier string will get changed\n"
                 "5. \"new_verifier\"          (string, optional, default=\"\") the new verifier string that will be evaluated when restricted asset transfers are made\n"
                 "6. \"change_address\"        (string, optional, default=\"\") address that the rvn change will be sent to, if it is empty, change address will be generated for you\n"
@@ -2872,7 +2899,7 @@ UniValue transferqualifier(const JSONRPCRequest& request)
                 "\nArguments:\n"
                 "1. \"qualifier_name\"           (string, required) name of qualifier asset\n"
                 "2. \"qty\"                      (numeric, required) number of assets you want to send to the address\n"
-                "3. \"to_address\"               (string, required) address to send the asset to\n"
+                "3. \"to_address\"               (string, required) address to send the asset to After protected asset rules activate it must be a protected asset destination: assetID|PQ address, or a P2AH address\n"
                 "4. \"change_address\"           (string, optional, default = \"\") the transaction change will be sent to this address\n"
                 "5. \"message\"                  (string, optional) Once RIP5 is voted in ipfs hash or txid hash to send along with the transfer\n"
                 "6. \"expire_time\"              (numeric, optional) UTC timestamp of when the message expires\n"
@@ -3029,6 +3056,7 @@ UniValue getsnapshot(const JSONRPCRequest& request)
                 "{\n"
                 "  name: (string),\n"
                 "  height: (number),\n"
+                "  address_form: \"holder_id\",  (string) A protected asset holder (PQ key, PQ script or P2AH) is listed by its 20-byte holder ID, Hash160 of the program, in P2PKH form. It is not a payment address: it has no private key and RVN paid to it is lost\n"
                 "  owners: [\n"
                 "    {\n"
                 "      address: (string),\n"
@@ -3055,6 +3083,7 @@ UniValue getsnapshot(const JSONRPCRequest& request)
     if (pAssetSnapshotDb->RetrieveOwnershipSnapshot(asset_name, block_height, snapshotDbEntry)) {
         result.push_back(Pair("name", snapshotDbEntry.assetName));
         result.push_back(Pair("height", snapshotDbEntry.height));
+        result.push_back(Pair("address_form", "holder_id"));
 
         UniValue entries(UniValue::VARR);
         for (auto const & ownerAndAmt : snapshotDbEntry.ownersAndAmounts) {
@@ -3101,7 +3130,7 @@ UniValue purgesnapshot(const JSONRPCRequest& request)
     std::string asset_name = request.params[0].get_str();
     int block_height = 0;
     if (request.params.size() > 1) {
-        block_height = request.params[2].get_int();
+        block_height = request.params[1].get_int();
     }
 
     if (!pAssetSnapshotDb)
@@ -3127,7 +3156,20 @@ UniValue getmineableaccrual(const JSONRPCRequest& request)
     if (request.fHelp || request.params.size() != 1)
         throw std::runtime_error(
             "getmineableaccrual \"asset_name\"\n"
-            "\nReturns mineable accrual state for a & asset.\n");
+            "\nReturns mineable accrual state for a & asset, as of the tip.\n"
+            "\nResult:\n"
+            "{\n"
+            "  funded_periods: (number) periods paid for so far\n"
+            "  max_periods: (number) periods the schedule can ever reach\n"
+            "  on_hold: (boolean) every funded period matured and more can be funded: nothing accrues until an extension confirms\n"
+            "  fund_address: (string) the P2AH that receives the fund share, if there is one\n"
+            "  matured_periods: (number) periods matured so far\n"
+            "  claimed_periods: (number) periods already minted\n"
+            "  delta_periods: (number) matured periods not claimed yet\n"
+            "  accrued_amount: (numeric) amount the next claim mints, at the tip\n"
+            "  accrued_miner: (numeric) miner share of it\n"
+            "  accrued_fund: (numeric) fund share of it\n"
+            "}\n");
 
     if (!IsMineableAssetsDeployed())
         throw JSONRPCError(RPC_INVALID_PARAMETER, "mineable_assets soft fork is not active");
@@ -3147,6 +3189,11 @@ UniValue getmineableaccrual(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "no active mineable schedule for asset");
 
     UniValue ret(UniValue::VOBJ);
+    ret.push_back(Pair("funded_periods", info.funded_periods));
+    ret.push_back(Pair("max_periods", info.max_periods));
+    ret.push_back(Pair("on_hold", info.on_hold));
+    if (!info.fund_address.empty())
+        ret.push_back(Pair("fund_address", info.fund_address));
     ret.push_back(Pair("matured_periods", info.matured_periods));
     ret.push_back(Pair("claimed_periods", info.claimed_periods));
     ret.push_back(Pair("delta_periods", info.delta_periods));
@@ -3161,7 +3208,10 @@ UniValue issuemineabletestrun(const JSONRPCRequest& request)
     if (request.fHelp || request.params.size() < 3 || request.params.size() > 6)
         throw std::runtime_error(
             "issuemineabletestrun \"root_asset\" qty per_block ( nth_block fund_amt units )\n"
-            "\nEstimate mineable issuance cost and duration.\n");
+            "\nEstimate the cost and duration of a mineable schedule's first funded qty.\n"
+            "Rate, nth_block, fund_amt and units can't change after issue. A schedule with a fund_amt\n"
+            "pays it to fund_address, the P2AH of the root's owner token. The owner token must already\n"
+            "be at a PQ key, PQ script or P2AH. Losing the owner token strands the fund share.\n");
 
     CIssueMineable issue;
     issue.strRootAsset = request.params[0].get_str();
@@ -3186,6 +3236,9 @@ UniValue issuemineabletestrun(const JSONRPCRequest& request)
     ret.push_back(Pair("days", days));
     ret.push_back(Pair("months", months));
     ret.push_back(Pair("mineable_asset", issue.strMineableAsset));
+    ret.push_back(Pair("periods", issue.nTotalQty / issue.nPerBlock));
+    if (issue.nFundAmt > 0)
+        ret.push_back(Pair("fund_address", EncodeDestination(CAssetAuthID(GetMineableFundProgram(issue.strRootAsset)))));
     return ret;
 }
 
@@ -3213,7 +3266,7 @@ static const CRPCCommand commands[] =
     { "restricted assets",   "transferqualifier",          &transferqualifier,          {"qualifier_name", "qty", "to_address", "change_address", "message", "expire_time"}},
     { "restricted assets",   "issuerestrictedasset",       &issuerestrictedasset,       {"asset_name","qty","verifier","to_address","change_address","units","reissuable","has_ipfs","ipfs_hash"} },
     { "restricted assets",   "issuequalifierasset",        &issuequalifierasset,        {"asset_name","qty","to_address","change_address","has_ipfs","ipfs_hash"} },
-    { "restricted assets",   "reissuerestrictedasset",     &reissuerestrictedasset,     {"asset_name", "qty", "change_verifier", "new_verifier", "to_address", "change_address", "new_units", "reissuable", "new_ipfs"}},
+    { "restricted assets",   "reissuerestrictedasset",     &reissuerestrictedasset,     {"asset_name", "qty", "to_address", "change_verifier", "new_verifier", "change_address", "new_units", "reissuable", "new_ipfs"}},
     { "restricted assets",   "addtagtoaddress",            &addtagtoaddress,            {"tag_name", "to_address", "change_address", "asset_data"}},
     { "restricted assets",   "removetagfromaddress",       &removetagfromaddress,       {"tag_name", "to_address", "change_address", "asset_data"}},
     { "restricted assets",   "freezeaddress",              &freezeaddress,              {"asset_name", "address", "change_address", "asset_data"}},

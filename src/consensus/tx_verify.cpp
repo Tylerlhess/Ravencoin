@@ -861,7 +861,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             }
 
             if (IsAssetNameAnRestricted(data.assetName)) {
-                if (assetCache->CheckForAssetSpendRestriction(data.assetName, AssetRestrictionDestination(coin.out.scriptPubKey, data.destination), fAssetAuthDeployed)) {
+                if (assetCache->CheckForAssetSpendRestriction(data.assetName, AssetRestrictionDestination(coin.out.scriptPubKey, data.destination, pAssetContext), fAssetAuthDeployed)) {
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-restricted-asset-transfer-from-frozen-address", false, "", tx.GetHash());
                 }
             }
@@ -952,7 +952,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (!TransferAssetFromScript(txout.scriptPubKey, transfer, address, fTransferScriptsSizeDeployed))
                 return state.DoS(100, false, REJECT_INVALID, "bad-tx-asset-transfer-bad-deserialize", false, "", tx.GetHash());
 
-            if (!ContextualCheckTransferAsset(assetCache, transfer, AssetRestrictionAddress(txout.scriptPubKey, address), strError, pAssetContext))
+            if (!ContextualCheckTransferAsset(assetCache, transfer, AssetRestrictionAddress(txout.scriptPubKey, address, pAssetContext), strError, pAssetContext))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
 
             if (fTransferOverflowActive) {
@@ -1132,7 +1132,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-issue-restricted-verifier-search-" + strError, false, "", tx.GetHash());
 
             // Check the verifier string against the destination address
-            if (!ContextualCheckVerifierString(assetCache, verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress), strError, nullptr, fAssetAuthDeployed))
+            if (!ContextualCheckVerifierString(assetCache, verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress, pAssetContext), strError, nullptr, fAssetAuthDeployed))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
 
         } else {

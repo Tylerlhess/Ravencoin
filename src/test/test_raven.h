@@ -105,6 +105,11 @@ struct TestChain100Setup : public TestingSetup
                                                    const CScript &scriptPubKey,
                                                    const std::map<std::string, CAmount> &mineableClaims);
 
+    /** Same as CreateAndProcessBlock but appends these outputs to coinbase. */
+    CBlock CreateAndProcessBlockWithCoinbaseOutputs(const std::vector<CMutableTransaction> &txns,
+                                                    const CScript &scriptPubKey,
+                                                    const std::vector<CTxOut> &outputs);
+
     ~TestChain100Setup();
 
     std::vector<CTransaction> coinbaseTxns; // For convenience, coinbase transactions

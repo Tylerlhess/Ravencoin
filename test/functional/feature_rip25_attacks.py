@@ -214,7 +214,9 @@ class RIP25AttacksTest(RavenTestFramework):
         preimage = bytes.fromhex(info['preimage'])
         program = hashlib.sha256(preimage).digest()
         redeem = bytes([0x54, 0x20]) + program
-        p2sh = node.decodescript(redeem.hex())['p2sh']
+        # decodescript doesn't offer this address, so spell it out
+        redeem_hash = hashlib.new('ripemd160', hashlib.sha256(redeem).digest()).digest()
+        p2sh = node.decodescript((bytes([0xa9, 20]) + redeem_hash + bytes([0x87])).hex())['addresses'][0]
         txid = node.sendtoaddress(p2sh, 5)
         self.mine()
         coin = self.utxos_of(txid, lambda spk: p2sh in spk.get('addresses', []))[0]

@@ -11,6 +11,7 @@
 #include "consensus/consensus.h"
 #include "consensus/rip25.h"
 #include "consensus/validation.h"
+#include "core_io.h"
 #include "crypto/mldsa.h"
 #include "crypto/sha256.h"
 #include "hash.h"
@@ -28,6 +29,7 @@
 #include "utiltime.h"
 
 #include <boost/test/unit_test.hpp>
+#include <univalue.h>
 
 #include <vector>
 
@@ -436,6 +438,43 @@ BOOST_AUTO_TEST_CASE(combine_partial_signatures)
     BOOST_REQUIRE_EQUAL(merged.scriptWitness.stack.size(), 4U);
     BOOST_CHECK(std::vector<unsigned char>(merged.scriptWitness.stack[1]) == std::vector<unsigned char>(first.scriptWitness.stack[1]));
     BOOST_CHECK(merged.scriptWitness.stack[2].empty());
+}
+
+BOOST_AUTO_TEST_CASE(decoder_shows_the_protected_holder)
+{
+    uint256 program;
+    GetRandBytes(program.begin(), program.size());
+    const CKeyID holderID(Hash160(program.begin(), program.end()));
+    CScript legacy = GetScriptForDestination(holderID);
+    CAssetTransfer("HELD", 1 * COIN).ConstructTransaction(legacy);
+
+    for (int version : {2, 3, 4}) {
+        CScript script;
+        BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, script, version));
+        UniValue out(UniValue::VOBJ);
+        ScriptPubKeyToUniv(script, out, false);
+        BOOST_CHECK_EQUAL(find_value(out, "type").get_str(), "transfer_asset");
+        BOOST_CHECK_EQUAL(find_value(out, "addresses")[0].get_str(), EncodeProtectedAssetDestination(version, program));
+        BOOST_CHECK_EQUAL(find_value(out, "holder_id").get_str(), EncodeDestination(holderID));
+        // The decoder changes, the destination other code relies on doesn't
+        CTxDestination extracted;
+        BOOST_REQUIRE(ExtractDestination(script, extracted));
+        BOOST_CHECK(extracted == CTxDestination(holderID));
+    }
+
+    // A classical asset output keeps its P2PKH address
+    UniValue plain(UniValue::VOBJ);
+    ScriptPubKeyToUniv(legacy, plain, false);
+    BOOST_CHECK_EQUAL(find_value(plain, "addresses")[0].get_str(), EncodeDestination(holderID));
+    BOOST_CHECK(find_value(plain, "holder_id").isNull());
+
+    // An ID that doesn't commit to the program isn't presented as that holder
+    CScript mismatched;
+    BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, mismatched, 2));
+    mismatched[3] ^= 1;
+    UniValue wrong(UniValue::VOBJ);
+    ScriptPubKeyToUniv(mismatched, wrong, false);
+    BOOST_CHECK(find_value(wrong, "holder_id").isNull());
 }
 
 BOOST_AUTO_TEST_CASE(protected_recipient_decoding)

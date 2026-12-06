@@ -176,7 +176,8 @@ class CrossFixTest(RavenTestFramework):
         # shape 2: two sibling p2ah links share ONE key-held root.
         # KRA! sits at x1, which only KRA! itself can authorize (a dead end the
         # resolver has to back out of), so both links rest on key-held KRB!.
-        x1 = n0.addassetauthaddress(1, ["KRA!"])['address']
+        # A wallet that knows x1's preimage refuses the deposit, so it learns it afterwards.
+        x1 = n0.createassetauthaddress(1, ["KRA!"])['address']
         x2 = n0.addassetauthaddress(1, ["KRB!", "KRA!"])['address']
         tgt = n0.addassetauthaddress(2, ["LKA!", "LKB!"])['address']
         for asset, dest, quantity in (("KRA!", x1, 1),    # single KRA! token deposited at x1
@@ -186,6 +187,7 @@ class CrossFixTest(RavenTestFramework):
             self.fund_anchors(asset)
             n0.transfer(asset, quantity, dest)
             self.mine()
+        n0.addassetauthaddress(1, ["KRA!"])
 
         self.fund_anchors("KRB!")
         r2 = n0.spendassetauth(tgt, {n1.getnewpqassetaddress(): {'transfer': {'OVFB': 6}}})

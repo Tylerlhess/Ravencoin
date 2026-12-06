@@ -168,9 +168,10 @@ UniValue getrawtransaction(const JSONRPCRequest& request)
             "         \"reqSigs\" : n,            (numeric) The required sigs\n"
             "         \"type\" : \"pubkeyhash\",  (string) The type, eg 'pubkeyhash'\n"
             "         \"addresses\" : [           (json array of string)\n"
-            "           \"address\"        (string) raven address\n"
+            "           \"address\"        (string) raven address. For a protected asset output, the holder: assetID|PQ address, or a P2AH address\n"
             "           ,...\n"
-            "         ]\n"
+            "         ],\n"
+            "         \"holder_id\" : \"id\"   (string, optional) For a protected asset output, the 20-byte holder ID that tag and freeze RPCs and snapshots use. It has no private key: never pay RVN to it\n"
             "       }\n"
             "     }\n"
             "     ,...\n"
@@ -1630,9 +1631,10 @@ UniValue decoderawtransaction(const JSONRPCRequest& request)
             "           \"message\" : \"message\", (string optional) the message if one was sent\n"
             "           \"expire_time\" : n,      (numeric optional) the message epoch expiration time if one was set\n"
             "         \"addresses\" : [           (json array of string)\n"
-            "           \"12tvKAXCxZjSmdNbao16dKXC8tRWfcF5oc\"   (string) raven address\n"
+            "           \"12tvKAXCxZjSmdNbao16dKXC8tRWfcF5oc\"   (string) raven address. For a protected asset output, the holder: assetID|PQ address, or a P2AH address\n"
             "           ,...\n"
-            "         ]\n"
+            "         ],\n"
+            "         \"holder_id\" : \"id\"   (string, optional) For a protected asset output, the 20-byte holder ID that tag and freeze RPCs and snapshots use. It has no private key: never pay RVN to it\n"
             "       }\n"
             "     }\n"
             "     ,...\n"
@@ -1678,10 +1680,11 @@ UniValue decodescript(const JSONRPCRequest& request)
             "     \"expire_time\" : n,      (numeric optional ) the message epoch expiration time if one was set\n"
             "  \"reqSigs\": n,    (numeric) The required signatures\n"
             "  \"addresses\": [   (json array of string)\n"
-            "     \"address\"     (string) raven address\n"
+            "     \"address\"     (string) raven address. For a protected asset script, the holder: assetID|PQ address, or a P2AH address\n"
             "     ,...\n"
             "  ],\n"
-            "  \"p2sh\":\"address\",       (string) address of P2SH script wrapping this redeem script (not returned if the script is already a P2SH).\n"
+            "  \"holder_id\":\"id\",       (string, optional) For a protected asset script, the 20-byte holder ID that tag and freeze RPCs and snapshots use. It has no private key: never pay RVN to it\n"
+            "  \"p2sh\":\"address\",       (string) address of P2SH script wrapping this redeem script (not returned for a P2SH, an asset script, or a witness v2, v3 or v4 program).\n"
             "  \"(The following only appears if the script is an asset script)\n"
             "  \"asset_name\":\"name\",      (string) Name of the asset.\n"
             "  \"amount\":\"x.xx\",          (numeric) The amount of assets interacted with.\n"
@@ -1716,7 +1719,14 @@ UniValue decodescript(const JSONRPCRequest& request)
          type.get_str() == ASSET_REISSUE_STRING ||
          type.get_str() == ASSET_NEW_STRING ||
          type.get_str() == "nullassetdata");
-    if (type.isStr() && type.get_str() != "scripthash" && !is_asset_type) {
+    // Don't offer a P2SH for RIP-25 witness programs. Consensus refuses wrapped v4. Wrapped
+    // v2 and v3 are valid, but the wallet only spends them after importaddress with the p2sh
+    // flag, and they can't serve as anchors.
+    const bool is_native_rip25_type = type.isStr() &&
+        (type.get_str() == GetTxnOutputType(TX_WITNESS_V2_PQ_KEYHASH) ||
+         type.get_str() == GetTxnOutputType(TX_WITNESS_V3_PQ_SCRIPTHASH) ||
+         type.get_str() == GetTxnOutputType(TX_ASSET_AUTH));
+    if (type.isStr() && type.get_str() != "scripthash" && !is_asset_type && !is_native_rip25_type) {
         // P2SH cannot be wrapped in a P2SH. If this script is already a P2SH,
         // don't return the address for a P2SH of the P2SH.
         r.push_back(Pair("p2sh", EncodeDestination(CScriptID(script))));
@@ -1936,7 +1946,7 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
             "         \"scriptPubKey\": \"hex\",   (string, required) script key\n"
             "         \"redeemScript\": \"hex\",   (string, required for P2SH or P2WSH) redeem script\n"
             "         \"assetAuthPreimage\": \"hex\", (string, required for P2AH) pay-to-asset-hash preimage\n"
-            "         \"amount\": value            (numeric, required) The amount spent\n"
+            "         \"amount\": value            (numeric, required for witness inputs not in the UTXO set) The amount spent\n"
             "       }\n"
             "       ,...\n"
             "    ]\n"
@@ -2062,9 +2072,21 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
                 }
                 Coin newcoin;
                 newcoin.out.scriptPubKey = scriptPubKey;
-                newcoin.out.nValue = 0;
+                // Without an amount keep what the UTXO set knows, not 0.
+                newcoin.out.nValue = coin.IsSpent() ? 0 : coin.out.nValue;
                 if (prevOut.exists("amount")) {
                     newcoin.out.nValue = AmountFromValue(find_value(prevOut, "amount"));
+                } else if (coin.IsSpent()) {
+                    // A v2 or v3 signature commits to the amount, so one over a
+                    // guessed amount can never spend the coin.
+                    int nWitnessVersion = 0;
+                    std::vector<unsigned char> witnessProgram;
+                    if (scriptPubKey.IsWitnessProgram(nWitnessVersion, witnessProgram) &&
+                        (nWitnessVersion == 2 || nWitnessVersion == 3)) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                            strprintf("Missing amount in prevtxs for witness v%d input %s:%d, which is not in the UTXO set",
+                                      nWitnessVersion, txid.GetHex(), nOut));
+                    }
                 }
                 // Keep the chain height. A placeholder height of 1 made every
                 // supplied prevout look pre-activation, so the signer skipped

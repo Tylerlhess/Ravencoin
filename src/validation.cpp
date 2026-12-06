@@ -707,6 +707,10 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             if (!Consensus::CheckTxAssets(tx, state, view, GetCurrentAssetCache(), true, vReissueAssets, transferOverflowActive, false, nullptr, 0, nullptr, nullptr, AreAssetAuthDeployed()))
                 return error("%s: Consensus::CheckTxAssets: %s, %s", __func__, tx.GetHash().ToString(),
                              FormatStateMessage(state));
+            std::string strMineableError;
+            if (IsMineableAssetsDeployed() &&
+                !CheckMineableOwnerRules(tx, view, AreAssetAuthDeployed(), pqAssetActivationHeight, strMineableError))
+                return state.DoS(0, false, REJECT_INVALID, strMineableError);
         }
         /** RVN END */
 
@@ -1128,7 +1132,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                         pool.mapAssetMarkedGlobalFrozen[data.assetName].insert(hash);
                         pool.mapHashMarkedGlobalFrozen[hash].insert(data.assetName);
 
-                        auto pair = std::make_pair(EncodeDestination(data.destination), data.assetName);
+                        // The identity a freeze is stored under, so that confirming one evicts this spend
+                        auto pair = std::make_pair(EncodeDestination(AssetRestrictionDestination(coin.out.scriptPubKey, data.destination)), data.assetName);
                         pool.mapAddressesMarkedFrozen[pair].insert(hash);
                         pool.mapHashToAddressMarkedFrozen[hash].insert(pair);
                     }
@@ -3200,6 +3205,13 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
                     return error("%s: Consensus::CheckTxAssets: %s, %s", __func__, tx.GetHash().ToString(),
                                  FormatStateMessage(state));
                 }
+                std::string strMineableError;
+                if (assetContext.fMineableAssetsDeployed &&
+                    !CheckMineableOwnerRules(tx, view, assetContext.fAssetAuthDeployed, pqAssetActivationHeight, strMineableError)) {
+                    state.SetFailedTransaction(tx.GetHash());
+                    return state.DoS(100, error("%s: %s, %s", __func__, tx.GetHash().ToString(), strMineableError),
+                                     REJECT_INVALID, strMineableError);
+                }
             }
 
             /** RVN END */
@@ -4002,9 +4014,9 @@ public:
 };
 
 
-/** A mineable extension's exact burn depends on the schedule's claimed periods, so a claim
- *  in a block can invalidate an extension still in the mempool. Remove those, so that the
- *  next block template can't fail on one. */
+/** A block can invalidate a mineable extension still in the mempool, by filling the schedule
+ *  to its maximum or by reorganizing it away. Remove those, so that the next block template
+ *  can't fail on one. */
 static void RemoveStaleMineableExtensions()
 {
     AssertLockHeld(cs_main);

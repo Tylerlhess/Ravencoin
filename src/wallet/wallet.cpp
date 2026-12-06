@@ -2307,6 +2307,17 @@ CAmount CWallet::GetCredit(const CTxOut& txout, const isminefilter& filter,
     return ((IsMine(txout, originBlock) & filter) ? txout.nValue : 0);
 }
 
+//! The address book lists a P2AH under its address. ExtractDestination gives an asset
+//! it holds as the 20-byte holder ID, which isn't in the book, so look at the holder.
+static CTxDestination AddressBookDestination(const CScript& script, const CTxDestination& address)
+{
+    uint256 program;
+    int nVersion = 0;
+    if (script.IsP2AHHeldAssetScript() && GetPQAssetProgramVersion(script, program, nVersion) && nVersion == 4)
+        return CAssetAuthID(program);
+    return address;
+}
+
 bool CWallet::IsChange(const CTxOut& txout) const
 {
     // TODO: fix handling of 'change' outputs. The assumption is that any
@@ -2323,7 +2334,7 @@ bool CWallet::IsChange(const CTxOut& txout) const
             return true;
 
         LOCK(cs_wallet);
-        if (!mapAddressBook.count(address))
+        if (!mapAddressBook.count(AddressBookDestination(txout.scriptPubKey, address)))
             return true;
     }
     return false;
@@ -2337,7 +2348,7 @@ bool CWallet::IsChange(const CTxOut& txout, const CBlockIndex* originBlock) cons
             return true;
 
         LOCK(cs_wallet);
-        if (!mapAddressBook.count(address))
+        if (!mapAddressBook.count(AddressBookDestination(txout.scriptPubKey, address)))
             return true;
     }
     return false;
@@ -3458,6 +3469,12 @@ void CWallet::AvailableCoinsAll(std::vector<COutput>& vCoins, std::map<std::stri
                 if (IsSpent(wtxid, i))
                     continue;
 
+                // Funding with watched coins must not pick a P2AH coin: it can't move
+                // without owner tokens, so the transaction could never be mined.
+                if (coinControl && coinControl->fAllowWatchOnly && !coinControl->IsSelected(COutPoint((*it).first, i)) &&
+                    pcoin->tx->vout[i].scriptPubKey.IsPayToAssetAuthHash())
+                    continue;
+
                 isminetype mine = IsMine(pcoin->tx->vout[i], originBlock);
 
                 if (mine == ISMINE_NO) {
@@ -4376,6 +4393,19 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
         return false;
     }
 
+    {
+        // Stop a payment that can never be spent before any coins are chosen.
+        // Outputs the asset paths add are checked again below.
+        nFeeRet = 0;
+        std::vector<CTxOut> vRequested;
+        for (const auto& recipient : vecSend)
+            vRequested.emplace_back(recipient.nAmount, recipient.scriptPubKey);
+        if (!boost::get<CNoDestination>(&coin_control.destChange))
+            vRequested.emplace_back(0, GetScriptForDestination(coin_control.destChange));
+        if (!CheckOutputsNotLost(vRequested, strFailReason))
+            return false;
+    }
+
     wtxNew.fTimeReceivedIsTxTime = true;
     wtxNew.BindWallet(this);
     CMutableTransaction txNew;
@@ -4943,6 +4973,9 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                 // Add the new asset inputs into the tempSet so the dummysigntx will add the correct amount of sigsß
                 std::set<CInputCoin> tempSet = setCoins;
                 tempSet.insert(setAssets.begin(), setAssets.end());
+
+                if (!CheckOutputsNotLost(txNew.vout, strFailReason))
+                    return false;
 
                 // Fill in dummy signatures for fee calculation.
                 DummySignTx(txNew, tempSet);
@@ -6094,6 +6127,60 @@ bool CWallet::IsPQOnlyAssetID(const CTxDestination& dest) const
     return DecodePQOnlyAssetDestination(pair->second, decodedID, program) &&
            decodedID == *assetID &&
            EncodePQAssetDestination(decodedID, program) == pair->second;
+}
+
+bool CWallet::IsOwnAssetID(const CTxDestination& dest) const
+{
+    const CKeyID* assetID = boost::get<CKeyID>(&dest);
+    if (!assetID)
+        return false;
+    if (IsPQOnlyAssetID(dest))
+        return true;
+    const auto matches = [&assetID](const uint256& program) {
+        return CKeyID(Hash160(program.begin(), program.end())) == *assetID;
+    };
+    LOCK(cs_KeyStore);
+    return std::any_of(mapPQKeys.begin(), mapPQKeys.end(), [&](const PQKeyMap::value_type& e) { return matches(e.first); }) ||
+           std::any_of(mapCryptedPQKeys.begin(), mapCryptedPQKeys.end(), [&](const CryptedPQKeyMap::value_type& e) { return matches(e.first); }) ||
+           std::any_of(mapWitnessV3Scripts.begin(), mapWitnessV3Scripts.end(), [&](const WitnessV3ScriptMap::value_type& e) { return matches(e.first); }) ||
+           std::any_of(mapAssetAuthPreimages.begin(), mapAssetAuthPreimages.end(), [&](const AssetAuthPreimageMap::value_type& e) { return matches(e.first); });
+}
+
+bool CWallet::CheckOutputsNotLost(const std::vector<CTxOut>& vout, std::string& strFailReason) const
+{
+    for (const CTxOut& txout : vout) {
+        if (txout.scriptPubKey.IsPayToPublicKeyHash()) {
+            CTxDestination dest;
+            if (ExtractDestination(txout.scriptPubKey, dest) && IsOwnAssetID(dest)) {
+                strFailReason = strprintf(_("%s is an asset ID of this wallet, not a payment address: it has no private key and RVN sent to it would be lost. Use the PQ address after the | in its asset destination"),
+                                          EncodeDestination(dest));
+                return false;
+            }
+            continue;
+        }
+        if (!txout.scriptPubKey.IsP2AHHeldAssetScript())
+            continue;
+        std::string name;
+        CAmount amount;
+        uint256 program;
+        int nVersion = 0;
+        if (!GetAssetInfoFromScript(txout.scriptPubKey, name, amount) || !IsAssetNameAnOwner(name) ||
+            !GetPQAssetProgramVersion(txout.scriptPubKey, program, nVersion) || nVersion != 4)
+            continue;
+        std::vector<unsigned char> vchPreimage;
+        CAssetAuthPreimage preimage;
+        std::string strError;
+        if (!GetAssetAuthPreimage(program, vchPreimage) || !AssetAuthPreimageStrictFromRaw(vchPreimage, preimage, strError))
+            continue;
+        // The other named tokens can still spend the P2AH if there are enough of them
+        const auto named = std::find(preimage.vOwnerAssetNames.begin(), preimage.vOwnerAssetNames.end(), name);
+        if (named != preimage.vOwnerAssetNames.end() && preimage.vOwnerAssetNames.size() - 1 < preimage.nRequired) {
+            strFailReason = strprintf(_("Sending owner token %s to the P2AH %s would lock it permanently: spending from that P2AH requires moving this same token"),
+                                      name, EncodeDestination(CAssetAuthID(program)));
+            return false;
+        }
+    }
+    return true;
 }
 
 bool CWallet::StoreOwnedPQAssetDestination(const CKeyID& classicalKey, const uint256& pqProgram)

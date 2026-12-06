@@ -8,6 +8,8 @@
 #include "base58.h"
 #include "consensus/validation.h"
 #include "assets/assetdb.h"
+#include "coins.h"
+#include "hash.h"
 #include "validation.h"
 
 #include <algorithm>
@@ -15,7 +17,6 @@
 
 CMineableSchedule::CMineableSchedule()
 {
-    nFundHolderForm = 0;
     strRootAsset.clear();
     strMineableAsset.clear();
     nTotalQty = 0;
@@ -25,7 +26,7 @@ CMineableSchedule::CMineableSchedule()
     nUnits = 0;
     nHasIPFS = 0;
     strIPFSHash.clear();
-    nStartHeight = 0;
+    nResumeHeight = 0;
     nMaturedPeriods = 0;
     nClaimedPeriods = 0;
     nTotalMinted = 0;
@@ -44,15 +45,15 @@ int CMineableSchedule::GetTotalPeriods() const
 
 void CMineableSchedule::UpdateMaturity(int nHeight)
 {
-    if (!fActive || IsComplete())
+    if (!fActive || nHeight <= nResumeHeight || nNthBlock <= 0)
         return;
-    if (nHeight <= nStartHeight || nNthBlock <= 0)
+    const int remaining = GetTotalPeriods() - nMaturedPeriods;
+    if (remaining <= 0)
         return;
 
-    const int elapsed = nHeight - nStartHeight;
-    const int shouldMature = std::min(GetTotalPeriods(), elapsed / nNthBlock);
-    if (shouldMature > nMaturedPeriods)
-        nMaturedPeriods = shouldMature;
+    const int periods = std::min(remaining, (nHeight - nResumeHeight) / nNthBlock);
+    nMaturedPeriods += periods;
+    nResumeHeight += periods * nNthBlock;
 }
 
 CAmount CMineableSchedule::GetAccruedAmount() const
@@ -89,6 +90,16 @@ bool CMineableSchedule::IsComplete() const
     return nTotalMinted >= nTotalQty || nClaimedPeriods >= GetTotalPeriods();
 }
 
+bool CMineableSchedule::CanExtend() const
+{
+    return fAllowExtension && nPerBlock > 0 && nTotalQty + nPerBlock <= nMaxTotalQty;
+}
+
+bool CMineableSchedule::IsOnHold() const
+{
+    return fActive && nMaturedPeriods >= GetTotalPeriods() && CanExtend();
+}
+
 CIssueMineable::CIssueMineable()
 {
     strRootAsset.clear();
@@ -108,7 +119,6 @@ CReissueMineableSchedule::CReissueMineableSchedule()
 {
     strMineableAsset.clear();
     nAddQty = 0;
-    nNewNthBlock = 0;
 }
 
 void CIssueMineable::ConstructTransaction(CScript& script) const
@@ -141,7 +151,7 @@ void CReissueMineableSchedule::ConstructTransaction(CScript& script) const
 
 bool CReissueMineableSchedule::IsNull() const
 {
-    return strMineableAsset.empty() || (nAddQty <= 0 && nNewNthBlock <= 0);
+    return strMineableAsset.empty() || nAddQty <= 0;
 }
 
 bool CIssueMineable::IsNull() const
@@ -224,17 +234,31 @@ bool CheckIssueMineable(const CIssueMineable& issue, std::string& strError)
         return false;
     }
     if (issue.fAllowExtension) {
-        const CAmount cap = issue.nMaxTotalQty > 0 ? issue.nMaxTotalQty : issue.nTotalQty;
-        if (cap / issue.nPerBlock > std::numeric_limits<int>::max()) {
+        // Extendable means a fixed distribution with a stated maximum.
+        if (issue.nMaxTotalQty == 0) {
+            strError = "bad-txns-mineable-max-required";
+            return false;
+        }
+        if (issue.nMaxTotalQty / issue.nPerBlock > std::numeric_limits<int>::max()) {
             strError = "bad-txns-mineable-periods";
             return false;
         }
-        if (cap < issue.nTotalQty) {
+        if (issue.nMaxTotalQty < issue.nTotalQty) {
             strError = "bad-txns-mineable-max-below-total";
             return false;
         }
     } else if (issue.nMaxTotalQty > 0 && issue.nMaxTotalQty != issue.nTotalQty) {
         strError = "bad-txns-mineable-max-without-extension";
+        return false;
+    }
+    // A claim has to be movable, so every amount a schedule can produce respects its units.
+    if (!CheckAmountWithUnits(issue.nTotalQty, issue.nUnits) || !CheckAmountWithUnits(issue.nPerBlock, issue.nUnits) ||
+        !CheckAmountWithUnits(issue.nFundAmt, issue.nUnits) || !CheckAmountWithUnits(issue.nMaxTotalQty, issue.nUnits)) {
+        strError = "bad-txns-mineable-units-amount";
+        return false;
+    }
+    if (issue.nHasIPFS != 0 && issue.nHasIPFS != 1) {
+        strError = "bad-txns-mineable-has-ipfs";
         return false;
     }
     AssetType rootType;
@@ -245,41 +269,28 @@ bool CheckIssueMineable(const CIssueMineable& issue, std::string& strError)
     return true;
 }
 
-bool IsNthBlockExtensionCompatible(int oldNth, int newNth)
+CAmount CalculateMineableExtensionCost(const CMineableSchedule& schedule, CAmount nAddQty)
 {
-    if (newNth <= 0 || newNth == oldNth)
-        return true;
-    if (newNth > oldNth)
-        return false;
-    return oldNth % newNth == 0;
+    if (nAddQty <= 0 || schedule.nPerBlock <= 0)
+        return 0;
+    const CAmount addPeriods = nAddQty / schedule.nPerBlock;
+    if (addPeriods > MAX_MONEY / MINEABLE_COST_PER_PERIOD)
+        return MAX_MONEY;
+    return addPeriods * MINEABLE_COST_PER_PERIOD;
 }
 
-CAmount CalculateMineableExtensionCost(const CMineableSchedule& schedule, CAmount nAddQty, int nNewNthBlock)
+uint256 GetMineableFundProgram(const std::string& rootAsset)
 {
-    CAmount cost = 0;
-    if (nAddQty > 0) {
-        if (schedule.nPerBlock <= 0)
-            return 0;
-        const CAmount addPeriods = nAddQty / schedule.nPerBlock;
-        if (addPeriods > MAX_MONEY / MINEABLE_COST_PER_PERIOD)
-            return MAX_MONEY;
-        cost = addPeriods * MINEABLE_COST_PER_PERIOD;
-    }
+    return CAssetAuthPreimage(1, {rootAsset + OWNER_TAG}).GetHash();
+}
 
-    const int effectiveNewNth = nNewNthBlock > 0 ? nNewNthBlock : schedule.nNthBlock;
-    if (effectiveNewNth != schedule.nNthBlock) {
-        if (effectiveNewNth == 1 && schedule.nNthBlock > 1) {
-            const int remaining = schedule.GetTotalPeriods() - schedule.nClaimedPeriods;
-            const CAmount costPerPeriod = static_cast<CAmount>(schedule.nNthBlock - 1) * MINEABLE_COST_PER_PERIOD;
-            if (remaining > (MAX_MONEY - cost) / costPerPeriod)
-                return MAX_MONEY;
-            if (remaining > 0)
-                cost += remaining * costPerPeriod;
-        } else if (!IsNthBlockExtensionCompatible(schedule.nNthBlock, effectiveNewNth)) {
-            return MAX_MONEY;
-        }
-    }
-    return cost;
+bool IsMineableFundPrefix(const CScript& script, const std::string& rootAsset)
+{
+    const uint256 program = GetMineableFundProgram(rootAsset);
+    const uint160 holder = Hash160(program.begin(), program.end());
+    return script.size() >= 25 && script[0] == OP_1 && script[1] == OP_4 && script[2] == 20 &&
+           std::equal(holder.begin(), holder.end(), script.begin() + 3) &&
+           script[23] == OP_DROP && script[24] == OP_DROP;
 }
 
 bool CheckReissueMineableSchedule(const CReissueMineableSchedule& reissue, std::string& strError)
@@ -293,43 +304,31 @@ bool CheckReissueMineableSchedule(const CReissueMineableSchedule& reissue, std::
         strError = "bad-txns-mineable-reissue-qty";
         return false;
     }
-    if (reissue.nAddQty == 0 && reissue.nNewNthBlock <= 0) {
+    if (reissue.nAddQty == 0) {
         strError = "bad-txns-mineable-reissue-empty";
-        return false;
-    }
-    if (reissue.nNewNthBlock < 0 || reissue.nNewNthBlock > 10080) {
-        strError = "bad-txns-mineable-reissue-nth";
         return false;
     }
     return true;
 }
 
-bool ApplyScheduleExtension(CMineableSchedule& schedule, CAmount nAddQty, int nNewNthBlock, std::string& strError)
+bool ApplyScheduleExtension(CMineableSchedule& schedule, CAmount nAddQty, int nHeight, std::string& strError)
 {
     strError.clear();
-    if (nAddQty > 0) {
-        if (schedule.nPerBlock <= 0 || nAddQty % schedule.nPerBlock != 0) {
-            strError = "bad-txns-mineable-reissue-per-block";
-            return false;
-        }
-        if (schedule.nTotalQty + nAddQty > schedule.nMaxTotalQty) {
-            strError = "bad-txns-mineable-reissue-cap";
-            return false;
-        }
-        schedule.nTotalQty += nAddQty;
+    if (nAddQty <= 0 || schedule.nPerBlock <= 0 || nAddQty % schedule.nPerBlock != 0) {
+        strError = "bad-txns-mineable-reissue-per-block";
+        return false;
+    }
+    if (schedule.nTotalQty + nAddQty > schedule.nMaxTotalQty) {
+        strError = "bad-txns-mineable-reissue-cap";
+        return false;
     }
 
-    if (nNewNthBlock > 0 && nNewNthBlock != schedule.nNthBlock) {
-        if (nNewNthBlock > schedule.nNthBlock) {
-            strError = "bad-txns-mineable-reissue-slower-nth";
-            return false;
-        }
-        if (nNewNthBlock != 1 && schedule.nNthBlock % nNewNthBlock != 0) {
-            strError = "bad-txns-mineable-reissue-nth-indivisible";
-            return false;
-        }
-        schedule.nNthBlock = nNewNthBlock;
-    }
+    // With funded periods left the schedule simply continues. Without any it was on
+    // hold, and accrual resumes from this block: the time on hold is not paid out.
+    schedule.UpdateMaturity(nHeight);
+    if (schedule.nMaturedPeriods >= schedule.GetTotalPeriods())
+        schedule.nResumeHeight = nHeight;
+    schedule.nTotalQty += nAddQty;
     return true;
 }
 
@@ -357,18 +356,7 @@ bool ContextualCheckReissueMineableSchedule(CAssetsCache* assetCache, CMineableA
         strError = "bad-txns-mineable-reissue-cap";
         return false;
     }
-    const int effectiveNewNth = reissue.nNewNthBlock > 0 ? reissue.nNewNthBlock : schedule.nNthBlock;
-    if (effectiveNewNth != schedule.nNthBlock) {
-        if (effectiveNewNth > schedule.nNthBlock) {
-            strError = "bad-txns-mineable-reissue-slower-nth";
-            return false;
-        }
-        if (effectiveNewNth != 1 && schedule.nNthBlock % effectiveNewNth != 0) {
-            strError = "bad-txns-mineable-reissue-nth-indivisible";
-            return false;
-        }
-    }
-    if (CalculateMineableExtensionCost(schedule, reissue.nAddQty, reissue.nNewNthBlock) >= MAX_MONEY) {
+    if (CalculateMineableExtensionCost(schedule, reissue.nAddQty) >= MAX_MONEY) {
         strError = "bad-txns-mineable-reissue-cost";
         return false;
     }
@@ -434,39 +422,98 @@ bool ContextualCheckReissueMineableTx(const CTransaction& tx, CMineableAssetsVie
         strError = "bad-txns-mineable-reissue-unknown";
         return false;
     }
-    const CAmount expectedBurn = CalculateMineableExtensionCost(schedule, reissue.nAddQty, reissue.nNewNthBlock);
-    if (expectedBurn > 0) {
-        const CScript burnScript = GetScriptForDestination(DecodeDestination(GetParams().IssueAssetBurnAddress()));
-        bool foundBurn = false;
+    // The fund destination is fixed: an extension can't name another one.
+    if (schedule.nFundAmt > 0) {
         for (const auto& out : tx.vout) {
-            if (out.scriptPubKey == burnScript && out.nValue == expectedBurn)
-                foundBurn = true;
+            if (IsScriptReissueMineableAsset(out.scriptPubKey) && !IsMineableFundPrefix(out.scriptPubKey, schedule.strRootAsset)) {
+                strError = "bad-txns-mineable-fund-destination";
+                return false;
+            }
         }
-        if (!foundBurn) {
-            strError = "bad-txns-mineable-reissue-burn";
+    }
+    const CAmount expectedBurn = CalculateMineableExtensionCost(schedule, reissue.nAddQty);
+    const CScript burnScript = GetScriptForDestination(DecodeDestination(GetParams().IssueAssetBurnAddress()));
+    bool foundBurn = false;
+    for (const auto& out : tx.vout) {
+        if (out.scriptPubKey == burnScript && out.nValue == expectedBurn)
+            foundBurn = true;
+    }
+    if (!foundBurn) {
+        strError = "bad-txns-mineable-reissue-burn";
+        return false;
+    }
+    return true;
+}
+
+bool CheckMineableOwnerRules(const CTransaction& tx, const CCoinsViewCache& inputs, bool fAssetAuthActive,
+                             int pqAssetActivationHeight, std::string& strError)
+{
+    std::string strRoot;
+    bool fFundShare = false;
+    std::string address;
+    if (tx.IsIssueMineableAsset()) {
+        CIssueMineable issue;
+        if (!IssueMineableFromTransaction(tx, issue, address)) {
+            strError = "bad-txns-mineable-serialization-failed";
             return false;
         }
+        strRoot = issue.strRootAsset;
+        fFundShare = issue.nFundAmt > 0;
+    } else if (tx.IsReissueMineableAsset()) {
+        CReissueMineableSchedule reissue;
+        if (!ReissueMineableFromTransaction(tx, reissue, address) || !IsMineableAssetName(reissue.strMineableAsset)) {
+            strError = "bad-txns-mineable-reissue-serialization-failed";
+            return false;
+        }
+        strRoot = reissue.strMineableAsset.substr(1);
+    } else {
+        return true;
+    }
+
+    if (pqAssetActivationHeight < 0) {
+        strError = "bad-txns-mineable-pq-rules-inactive";
+        return false;
+    }
+    // The fund share goes to a P2AH, so it would pile up unspendable on a chain without them.
+    if (fFundShare && !fAssetAuthActive) {
+        strError = "bad-txns-mineable-fund-needs-p2ah";
+        return false;
+    }
+
+    // The token's output is protected already: CheckTxPQAssets refuses any other new
+    // asset output. Its input has to be too, or a classical key signs for the schedule.
+    bool fFound = false;
+    for (const CTxIn& input : tx.vin) {
+        const Coin& coin = inputs.AccessCoin(input.prevout);
+        std::string strName;
+        CAmount nAmount = 0;
+        if (coin.IsSpent() || !coin.IsAsset() || !GetAssetInfoFromScript(coin.out.scriptPubKey, strName, nAmount) ||
+            strName != strRoot + OWNER_TAG)
+            continue;
+        uint256 program;
+        int nVersion = 0;
+        if (!GetPQAssetProgramVersion(coin.out.scriptPubKey, program, nVersion) || coin.out.scriptPubKey[0] != OP_1 ||
+            nVersion < 2 || coin.nHeight < static_cast<uint32_t>(pqAssetActivationHeight)) {
+            strError = "bad-txns-mineable-owner-not-protected";
+            return false;
+        }
+        fFound = true;
+    }
+    if (!fFound) {
+        strError = "bad-txns-mineable-owner-not-protected";
+        return false;
     }
     return true;
 }
 
 
-/** Holder form byte of the schedule output in a mineable issue or extension. */
-static unsigned char FundHolderFormFromTx(const CTransaction& tx)
+//! Whether a coinbase asset output pays a root's fund: held by exactly its P2AH.
+static bool IsFundClaimOutput(const std::string& rootAsset, const CTxOut& out)
 {
-    for (const CTxOut& out : tx.vout) {
-        if ((IsScriptIssueMineableAsset(out.scriptPubKey) || IsScriptReissueMineableAsset(out.scriptPubKey)) &&
-            out.scriptPubKey.size() > 1)
-            return out.scriptPubKey[1];
-    }
-    return 0;
-}
-
-//! Whether a coinbase asset output pays this schedule's fund: same holder and same form.
-static bool IsFundClaimOutput(const CMineableSchedule& schedule, const CTxOut& out, const std::string& address)
-{
-    return address == schedule.strFundAddress && out.scriptPubKey.size() > 1 &&
-           out.scriptPubKey[1] == schedule.nFundHolderForm;
+    uint256 program;
+    int nVersion = 0;
+    return GetPQAssetProgramVersion(out.scriptPubKey, program, nVersion) && out.scriptPubKey[0] == OP_1 &&
+           nVersion == 4 && program == GetMineableFundProgram(rootAsset);
 }
 
 bool RegisterMineableScheduleFromTx(const CTransaction& tx, int nHeight, const uint256& blockHash,
@@ -487,7 +534,7 @@ bool RegisterMineableScheduleFromTx(const CTransaction& tx, int nHeight, const u
     schedule.nUnits = issue.nUnits;
     schedule.nHasIPFS = issue.nHasIPFS;
     schedule.strIPFSHash = issue.strIPFSHash;
-    schedule.nStartHeight = nHeight;
+    schedule.nResumeHeight = nHeight;
     schedule.nMaturedPeriods = 0;
     schedule.nClaimedPeriods = 0;
     schedule.nTotalMinted = 0;
@@ -495,8 +542,6 @@ bool RegisterMineableScheduleFromTx(const CTransaction& tx, int nHeight, const u
     schedule.fActive = true;
     schedule.fAllowExtension = issue.fAllowExtension;
     schedule.nMaxTotalQty = issue.nMaxTotalQty > 0 ? issue.nMaxTotalQty : issue.nTotalQty;
-    schedule.strFundAddress = address;
-    schedule.nFundHolderForm = FundHolderFormFromTx(tx);
 
     if (!assetsCache)
         return false;
@@ -529,14 +574,9 @@ bool ExtendMineableScheduleFromTx(const CTransaction& tx, int nHeight, CMineable
     if (!ContextualCheckReissueMineableSchedule(nullptr, db, reissue, address, strError))
         return false;
 
-    if (!ApplyScheduleExtension(schedule, reissue.nAddQty, reissue.nNewNthBlock, strError))
+    if (!ApplyScheduleExtension(schedule, reissue.nAddQty, nHeight, strError))
         return false;
-    if (!address.empty()) {
-        schedule.strFundAddress = address;
-        schedule.nFundHolderForm = FundHolderFormFromTx(tx);
-    }
 
-    (void)nHeight;
     return db.WriteSchedule(schedule);
 }
 
@@ -654,6 +694,10 @@ bool GetMineableAccrualForAsset(const std::string& assetName, int nHeight,
         return false;
 
     schedule.UpdateMaturity(nHeight);
+    info.funded_periods = schedule.GetTotalPeriods();
+    info.max_periods = static_cast<int>(schedule.nMaxTotalQty / schedule.nPerBlock);
+    info.on_hold = schedule.IsOnHold();
+    info.fund_address = schedule.nFundAmt > 0 ? EncodeDestination(CAssetAuthID(GetMineableFundProgram(schedule.strRootAsset))) : "";
     info.matured_periods = schedule.nMaturedPeriods;
     info.claimed_periods = schedule.nClaimedPeriods;
     info.delta_periods = schedule.nMaturedPeriods - schedule.nClaimedPeriods;
@@ -671,8 +715,12 @@ bool ValidateMineableCoinbaseClaims(const CTransaction& coinbase, int nHeight,
     if (!coinbase.IsCoinBase())
         return state.DoS(100, false, REJECT_INVALID, "bad-mineable-not-coinbase");
 
-    std::map<std::string, CAmount> minerByAsset;
-    std::map<std::string, CAmount> fundByAsset;
+    struct Claim {
+        bool fHasMiner = false;
+        CAmount nMiner = 0;
+        CAmount nFund = 0;
+    };
+    std::map<std::string, Claim> claims;
 
     for (const auto& out : coinbase.vout) {
         CAssetTransfer transfer;
@@ -685,51 +733,45 @@ bool ValidateMineableCoinbaseClaims(const CTransaction& coinbase, int nHeight,
             return state.DoS(100, false, REJECT_INVALID, "bad-mineable-unknown-schedule");
         }
 
-        schedule.UpdateMaturity(nHeight);
-        const CAmount expectedFund = schedule.GetAccruedFundAmount();
-        if (expectedFund > 0 && schedule.strFundAddress.empty()) {
-            return state.DoS(100, false, REJECT_INVALID, "bad-mineable-owner-address");
-        }
+        // Coinbases skip the amount checks of CheckTxAssets, so make them here. Without
+        // them, negative or wrapping fund outputs can sum to the fund share while
+        // creating any amount of the asset. A share of zero has no output at all.
+        if (transfer.nAmount <= 0 || transfer.nAmount > MAX_MONEY)
+            return state.DoS(100, false, REJECT_INVALID, "bad-mineable-claim-range");
+        if (!CheckAmountWithUnits(transfer.nAmount, schedule.nUnits))
+            return state.DoS(100, false, REJECT_INVALID, "bad-mineable-claim-units");
 
-        if (expectedFund > 0 && IsFundClaimOutput(schedule, out, address)) {
-            fundByAsset[transfer.strName] += transfer.nAmount;
+        Claim& claim = claims[transfer.strName];
+        if (schedule.nFundAmt > 0 && IsFundClaimOutput(schedule.strRootAsset, out)) {
+            if (transfer.nAmount > MAX_MONEY - claim.nFund)
+                return state.DoS(100, false, REJECT_INVALID, "bad-mineable-claim-range");
+            claim.nFund += transfer.nAmount;
         } else {
-            if (minerByAsset.count(transfer.strName)) {
+            if (claim.fHasMiner) {
                 return state.DoS(100, false, REJECT_INVALID, "bad-mineable-duplicate-claim");
             }
-            minerByAsset[transfer.strName] = transfer.nAmount;
+            claim.fHasMiner = true;
+            claim.nMiner = transfer.nAmount;
         }
     }
 
-    for (const auto& entry : minerByAsset) {
+    for (const auto& entry : claims) {
         CMineableSchedule schedule;
         if (!db.ReadSchedule(entry.first, schedule))
             return state.DoS(100, false, REJECT_INVALID, "bad-mineable-unknown-schedule");
         schedule.UpdateMaturity(nHeight);
 
-        const CAmount expectedTotal = schedule.GetAccruedAmount();
-        const CAmount expectedMiner = schedule.GetAccruedMinerAmount();
-        const CAmount expectedFund = schedule.GetAccruedFundAmount();
-
-        if (expectedTotal <= 0) {
+        if (schedule.GetAccruedAmount() <= 0) {
             return state.DoS(100, false, REJECT_INVALID, "bad-mineable-nothing-accrued");
         }
-        if (entry.second != expectedMiner) {
+        if (entry.second.nMiner != schedule.GetAccruedMinerAmount()) {
             return state.DoS(100, false, REJECT_INVALID, "bad-mineable-claim-amount");
         }
-        if (expectedFund > 0) {
-            if (!fundByAsset.count(entry.first) || fundByAsset.at(entry.first) != expectedFund) {
-                return state.DoS(100, false, REJECT_INVALID, "bad-mineable-fund-amount");
-            }
-        }
-        (void)assetCache;
-    }
-
-    for (const auto& entry : fundByAsset) {
-        if (!minerByAsset.count(entry.first)) {
-            return state.DoS(100, false, REJECT_INVALID, "bad-mineable-fund-without-miner");
+        if (entry.second.nFund != schedule.GetAccruedFundAmount()) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-mineable-fund-amount");
         }
     }
+    (void)assetCache;
 
     return true;
 }
@@ -754,29 +796,13 @@ bool ApplyMineableCoinbaseClaims(const CTransaction& coinbase, int nHeight,
 
         schedule.UpdateMaturity(nHeight);
         const CAmount accrued = schedule.GetAccruedAmount();
-        const CAmount expectedMiner = schedule.GetAccruedMinerAmount();
         if (accrued <= 0)
-            continue;
-
-        CAmount claimedMiner = 0;
-        for (const auto& claimOut : coinbase.vout) {
-            CAssetTransfer t;
-            std::string addr;
-            if (!IsMineableCoinbaseAssetOutput(claimOut, t, addr))
-                continue;
-            if (t.strName != transfer.strName)
-                continue;
-            if (schedule.GetAccruedFundAmount() > 0 && IsFundClaimOutput(schedule, claimOut, addr))
-                continue;
-            claimedMiner = t.nAmount;
-            break;
-        }
-        if (claimedMiner != expectedMiner)
             continue;
 
         schedule.nClaimedPeriods = schedule.nMaturedPeriods;
         schedule.nTotalMinted += accrued;
-        if (schedule.IsComplete())
+        // A completed schedule with room under its maximum stays open for extensions.
+        if (schedule.IsComplete() && !schedule.CanExtend())
             schedule.fActive = false;
 
         if (!db.WriteSchedule(schedule))

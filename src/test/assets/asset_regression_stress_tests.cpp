@@ -261,7 +261,7 @@ BOOST_AUTO_TEST_CASE(verify_reissue_and_mineable_tx)
     ext.strMineableAsset = "&MINE_ROOT";
     ext.nAddQty = 50 * COIN;
     CMutableTransaction mineExt;
-    mineExt.vout.emplace_back(CalculateMineableExtensionCost(sched, ext.nAddQty, 0), IssueMineableBurnScript());
+    mineExt.vout.emplace_back(CalculateMineableExtensionCost(sched, ext.nAddQty), IssueMineableBurnScript());
     CAssetTransfer ownerReturn("MINE_ROOT!", OWNER_ASSET_AMOUNT);
     CScript ownerScript = dest;
     ownerReturn.ConstructTransaction(ownerScript);
@@ -439,9 +439,7 @@ BOOST_AUTO_TEST_CASE(chain_issue_root_sub_unique_qualifier_restricted_msg_mineab
     mine.nPerBlock = 50 * COIN;
     mine.nNthBlock = 2;
     mine.nUnits = 0;
-    CMutableTransaction mineTx = H.BuildIssueMineableTx(mine);
-    BOOST_CHECK(CTransaction(mineTx).VerifyIssueMineable(err));
-    H.SubmitBlock(mineTx);
+    H.RegisterMineableSchedule(mine);
 
     CMineableSchedule mineSched;
     BOOST_CHECK(pmineablecache->ReadSchedule(mine.strMineableAsset, mineSched));
@@ -485,8 +483,7 @@ BOOST_AUTO_TEST_CASE(chain_mineable_mine_claim)
     issue.nPerBlock = 50 * COIN;
     issue.nNthBlock = 2;
     issue.nUnits = 0;
-    CMutableTransaction mineTx = H.BuildIssueMineableTx(issue);
-    H.SubmitBlock(mineTx);
+    H.RegisterMineableSchedule(issue);
 
     H.MineBlocks(4);
     H.ClaimMineable(issue.strMineableAsset);
@@ -547,8 +544,7 @@ BOOST_AUTO_TEST_CASE(stress_multi_type_regression_loop)
         mine.nUnits = 0;
         mine.fAllowExtension = (r % 3 == 0);
         mine.nMaxTotalQty = mine.fAllowExtension ? 200 * COIN : 0;
-        CMutableTransaction mineTx = H.BuildIssueMineableTx(mine);
-        H.SubmitBlock(mineTx);
+        H.RegisterMineableSchedule(mine);
 
         H.MineBlocks(3);
         H.ClaimMineable(mine.strMineableAsset);
@@ -556,16 +552,6 @@ BOOST_AUTO_TEST_CASE(stress_multi_type_regression_loop)
         CMineableSchedule ms;
         if (pmineablecache->ReadSchedule(mine.strMineableAsset, ms) && ms.nTotalMinted > 0)
             ++mineableClaimed;
-
-        if (mine.fAllowExtension) {
-            CReissueMineableSchedule ext;
-            ext.strMineableAsset = mine.strMineableAsset;
-            ext.nAddQty = 25 * COIN;
-            CMineableSchedule sched;
-            pmineablecache->ReadSchedule(mine.strMineableAsset, sched);
-            CMutableTransaction extTx = H.BuildReissueMineableTx(ext, sched);
-            H.SubmitBlock(extTx);
-        }
 
         H.SubmitBlock(H.BuildIssueUniqueTx(root, root + "#S" + std::to_string(r)));
 

@@ -21,6 +21,7 @@ class CMineableAssetsView;
 #define MINEABLE_COST_PER_PERIOD (1 * COIN)
 
 class CAssetsCache;
+class CCoinsViewCache;
 class CValidationState;
 
 /** Schedule registered by issuemineable. */
@@ -36,29 +37,21 @@ public:
     int8_t nUnits;
     int8_t nHasIPFS;
     std::string strIPFSHash;
-    int nStartHeight;
+    /**
+     * Height the next period counts from: the issue height, then the height the
+     * last period matured at. An extension confirmed after the funded periods ran
+     * out moves it to its own block, so the time on hold is never paid out.
+     */
+    int nResumeHeight;
     int nMaturedPeriods;
     int nClaimedPeriods;
     CAmount nTotalMinted;
     uint256 issuanceTxid;
     bool fActive;
-    /** When false, schedule qty and nth_block are fixed after issuance. */
+    /** When false, nothing can be added after issuance. Rate, nth, fund share and units never change. */
     bool fAllowExtension;
-    /** Hard cap on total mineable qty (>= nTotalQty). No mint beyond this. */
+    /** Hard cap on total mineable qty (>= nTotalQty). nTotalQty is the part paid for so far. */
     CAmount nMaxTotalQty;
-    /**
-     * Destination of the fund share. Set from the issuemineable script and
-     * updated by reissuemineable, both of which must move the root owner
-     * token, so the owner chooses it and every node derives it from the
-     * chain alone (no address index).
-     */
-    std::string strFundAddress;
-    /**
-     * Byte 1 of the schedule output: the fund's holder form (OP_1 PQ key, OP_3 PQ
-     * script, OP_4 P2AH). strFundAddress is only the 20-byte holder ID, so without
-     * this a miner could pay the fund in another form, which nobody could spend.
-     */
-    unsigned char nFundHolderForm;
 
     CMineableSchedule();
 
@@ -80,7 +73,7 @@ public:
         } else if (ser_action.ForRead()) {
             strIPFSHash.clear();
         }
-        READWRITE(nStartHeight);
+        READWRITE(nResumeHeight);
         READWRITE(nMaturedPeriods);
         READWRITE(nClaimedPeriods);
         READWRITE(nTotalMinted);
@@ -88,8 +81,6 @@ public:
         READWRITE(fActive);
         READWRITE(fAllowExtension);
         READWRITE(nMaxTotalQty);
-        READWRITE(strFundAddress);
-        READWRITE(nFundHolderForm);
     }
 
     int GetTotalPeriods() const;
@@ -98,6 +89,10 @@ public:
     CAmount GetAccruedFundAmount() const;
     CAmount GetAccruedMinerAmount() const;
     bool IsComplete() const;
+    /** Whether at least one more period can still be funded. */
+    bool CanExtend() const;
+    /** Every funded period has matured and more can be funded: nothing accrues until they are. */
+    bool IsOnHold() const;
 };
 
 /** Payload in issuemineable transactions (rvnm script). */
@@ -146,14 +141,12 @@ public:
     bool IsNull() const;
 };
 
-/** Additive schedule extension (reissuemineable). Only increases qty and/or nth frequency. */
+/** Schedule extension (reissuemineable). Funds more periods at the same rate, up to the maximum. */
 class CReissueMineableSchedule
 {
 public:
     std::string strMineableAsset;
     CAmount nAddQty;
-    /** 0 = keep current nth_block. Must divide current nth or be 1 with recost. */
-    int nNewNthBlock;
 
     CReissueMineableSchedule();
 
@@ -164,7 +157,6 @@ public:
     {
         READWRITE(strMineableAsset);
         READWRITE(nAddQty);
-        READWRITE(nNewNthBlock);
     }
 
     void ConstructTransaction(CScript& script) const;
@@ -177,15 +169,25 @@ std::string MineableAssetNameFromRoot(const std::string& rootAsset);
 CAmount CalculateMineableIssuanceCost(const CIssueMineable& issue);
 void GetMineableIssuanceEstimate(const CIssueMineable& issue, CAmount& cost, int& days, int& months);
 
-/** True when new_nth divides old_nth (faster issuance) or new_nth is 0 (unchanged). */
-bool IsNthBlockExtensionCompatible(int oldNth, int newNth);
-CAmount CalculateMineableExtensionCost(const CMineableSchedule& schedule, CAmount nAddQty, int nNewNthBlock);
+CAmount CalculateMineableExtensionCost(const CMineableSchedule& schedule, CAmount nAddQty);
+
+/** Program of the P2AH that receives a root's fund share: SHA256 of the canonical 1-of-1 preimage over ROOT!. */
+uint256 GetMineableFundProgram(const std::string& rootAsset);
+/** Whether the 25-byte prefix of a schedule output is OP_1 OP_4 <Hash160(fund program)> OP_DROP OP_DROP. */
+bool IsMineableFundPrefix(const CScript& script, const std::string& rootAsset);
 
 bool CheckIssueMineable(const CIssueMineable& issue, std::string& strError);
 bool ContextualCheckIssueMineable(CAssetsCache* assetCache, CMineableAssetsView* view, const CIssueMineable& issue,
                                   const std::string& address, int nHeight, std::string& strError);
 /** Burn and schedule checks of a reissuemineable transaction against the current schedule. */
 bool ContextualCheckReissueMineableTx(const CTransaction& tx, CMineableAssetsView& db, std::string& strError);
+/**
+ * Deployment and owner rules of a schedule transaction. Refuses a schedule until the PQ asset
+ * rules are active, a fund share until P2AH can operate too, and any ROOT! input that is not
+ * already protected and created under the PQ asset rules. inputs must hold the spent coins.
+ */
+bool CheckMineableOwnerRules(const CTransaction& tx, const CCoinsViewCache& inputs, bool fAssetAuthActive,
+                             int pqAssetActivationHeight, std::string& strError);
 
 bool IssueMineableFromScript(const CScript& script, CIssueMineable& issue, std::string& address);
 bool IssueMineableFromTransaction(const CTransaction& tx, CIssueMineable& issue, std::string& address);
@@ -196,7 +198,7 @@ bool ContextualCheckReissueMineableSchedule(CAssetsCache* assetCache, CMineableA
                                             const std::string& address, std::string& strError);
 bool ReissueMineableFromScript(const CScript& script, CReissueMineableSchedule& reissue, std::string& address);
 bool ReissueMineableFromTransaction(const CTransaction& tx, CReissueMineableSchedule& reissue, std::string& address);
-bool ApplyScheduleExtension(CMineableSchedule& schedule, CAmount nAddQty, int nNewNthBlock, std::string& strError);
+bool ApplyScheduleExtension(CMineableSchedule& schedule, CAmount nAddQty, int nHeight, std::string& strError);
 bool ExtendMineableScheduleFromTx(const CTransaction& tx, int nHeight, CMineableAssetsView& db);
 
 bool IsMineableCoinbaseAssetOutput(const CTxOut& out, CAssetTransfer& transfer, std::string& address);
@@ -212,6 +214,11 @@ bool RegisterMineableScheduleFromTx(const CTransaction& tx, int nHeight, const u
 
 struct CMineableAccrualInfo
 {
+    int funded_periods;
+    int max_periods;
+    bool on_hold;
+    /** P2AH that receives the fund share. Empty without a fund share. */
+    std::string fund_address;
     int matured_periods;
     int claimed_periods;
     int delta_periods;

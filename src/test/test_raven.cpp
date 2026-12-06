@@ -213,6 +213,21 @@ TestChain100Setup::CreateAndProcessBlockWithMineableClaims(const std::vector<CMu
                                                            const CScript &scriptPubKey,
                                                            const std::map<std::string, CAmount> &mineableClaims)
 {
+    std::vector<CTxOut> outputs;
+    for (const auto& claim : mineableClaims) {
+        CAssetTransfer transfer(claim.first, claim.second);
+        CScript claimScript = scriptPubKey;
+        transfer.ConstructTransaction(claimScript);
+        outputs.emplace_back(0, claimScript);
+    }
+    return CreateAndProcessBlockWithCoinbaseOutputs(txns, scriptPubKey, outputs);
+}
+
+CBlock
+TestChain100Setup::CreateAndProcessBlockWithCoinbaseOutputs(const std::vector<CMutableTransaction> &txns,
+                                                            const CScript &scriptPubKey,
+                                                            const std::vector<CTxOut> &outputs)
+{
     const CChainParams &chainparams = GetParams();
     std::unique_ptr<CBlockTemplate> pblocktemplate = BlockAssembler(chainparams).CreateNewBlock(scriptPubKey);
     CBlock &block = pblocktemplate->block;
@@ -225,12 +240,7 @@ TestChain100Setup::CreateAndProcessBlockWithMineableClaims(const std::vector<CMu
     const int commitpos = TestWitnessCommitmentIndex(block);
     if (commitpos != -1)
         coinbase.vout.erase(coinbase.vout.begin() + commitpos);
-    for (const auto& claim : mineableClaims) {
-        CAssetTransfer transfer(claim.first, claim.second);
-        CScript claimScript = scriptPubKey;
-        transfer.ConstructTransaction(claimScript);
-        coinbase.vout.emplace_back(0, claimScript);
-    }
+    coinbase.vout.insert(coinbase.vout.end(), outputs.begin(), outputs.end());
     block.vtx[0] = MakeTransactionRef(coinbase);
     RefreshBlockCommitments(block, chainparams);
 

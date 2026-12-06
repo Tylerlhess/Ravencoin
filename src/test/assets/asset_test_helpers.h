@@ -41,13 +41,14 @@ inline void ActivateAllAssetFeaturesForTest()
  * Set*Active switches above only cover mempool and RPC paths. This shortens
  * the regtest windows of the asset deployments to 4 blocks (the next
  * fixture's SelectParams restores the defaults) and mines signalling blocks
- * until all of them are active. The RIP-25 PQ deployments keep their windows.
+ * until all of them are active. The RIP-25 PQ asset rules stay off unless
+ * fPQAssets is set, since they refuse the classical outputs most tests build.
  */
-inline void ActivateAssetDeploymentsOnChain(TestChain100Setup& chain, bool fMineable = true)
+inline void ActivateAssetDeploymentsOnChain(TestChain100Setup& chain, bool fMineable = true, bool fPQAssets = false)
 {
     ActivateAllAssetFeaturesForTest();
 
-    const Consensus::DeploymentPos assetDeployments[] = {
+    std::vector<Consensus::DeploymentPos> assetDeployments = {
         Consensus::DEPLOYMENT_ASSETS,
         Consensus::DEPLOYMENT_MSG_REST_ASSETS,
         Consensus::DEPLOYMENT_TRANSFER_SCRIPT_SIZE,
@@ -55,13 +56,20 @@ inline void ActivateAssetDeploymentsOnChain(TestChain100Setup& chain, bool fMine
         Consensus::DEPLOYMENT_COINBASE_ASSETS,
         Consensus::DEPLOYMENT_TRANSFER_OVERFLOW,
         Consensus::DEPLOYMENT_P2AH,
-        // Left at its regtest window when !fMineable, so it stays inactive.
-        fMineable ? Consensus::DEPLOYMENT_MINEABLE_ASSETS : Consensus::DEPLOYMENT_P2AH,
     };
+    // Left at its regtest window when !fMineable, so it stays inactive.
+    if (fMineable)
+        assetDeployments.push_back(Consensus::DEPLOYMENT_MINEABLE_ASSETS);
+    if (fPQAssets)
+        assetDeployments.push_back(Consensus::DEPLOYMENT_PQ_ASSETS);
     Consensus::Params& consensus = const_cast<Consensus::Params&>(GetParams().GetConsensus());
     for (const auto pos : assetDeployments) {
         consensus.vDeployments[pos].nOverrideMinerConfirmationWindow = 4;
         consensus.vDeployments[pos].nOverrideRuleChangeActivationThreshold = 3;
+    }
+    if (fPQAssets) {
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_ASSETS].nTimeout = 999999999999LL;
     }
 
     const CScript coinbaseScript = CScript() << ToByteVector(chain.coinbaseKey.GetPubKey()) << OP_CHECKSIG;
@@ -357,66 +365,26 @@ struct AssetChainHelper
         return tx;
     }
 
-    CMutableTransaction BuildIssueMineableTx(const CIssueMineable& issue)
+    /**
+     * Open a schedule directly. A schedule transaction needs the PQ asset rules,
+     * which these classical chains leave off. mineable_tests.cpp covers those.
+     */
+    void RegisterMineableSchedule(const CIssueMineable& issue)
     {
-        // Opening a schedule moves the root owner token, like a reissue.
-        const CMutableTransaction ownerPrev = ownerSourceTx.at(issue.strRootAsset);
-        CMutableTransaction tx;
-        tx.vin.emplace_back(ownerOutpoints.at(issue.strRootAsset));
-        AppendCoinbaseInput(tx);
-        const CAmount burn = CalculateMineableIssuanceCost(issue);
-        tx.vout.emplace_back(burn, GetScriptForDestination(
-            DecodeDestination(GetParams().IssueAssetBurnAddress())));
-        tx.vout.emplace_back(50 * COIN, miner);
-        CAssetTransfer ownerReturn(issue.strRootAsset + OWNER_TAG, OWNER_ASSET_AMOUNT);
-        CScript ownerScript = miner;
-        ownerReturn.ConstructTransaction(ownerScript);
-        tx.vout.emplace_back(0, ownerScript);
-        CScript mineScript = miner;
-        issue.ConstructTransaction(mineScript);
-        tx.vout.emplace_back(0, mineScript);
-        SignPrevout(tx, 0, ownerPrev);
-        SignPrevout(tx, 1, chain.coinbaseTxns[nextCoinbase - 1]);
-        RememberOwner(issue.strRootAsset, tx, 2);
-        return tx;
-    }
-
-    CMutableTransaction BuildReissueMineableTx(const CReissueMineableSchedule& reissue,
-                                             const CMineableSchedule& schedule)
-    {
-        const CMutableTransaction ownerPrev = ownerSourceTx.at(schedule.strRootAsset);
-        CMutableTransaction tx;
-        tx.vin.emplace_back(ownerOutpoints.at(schedule.strRootAsset));
-        const CAmount burn = CalculateMineableExtensionCost(schedule, reissue.nAddQty, reissue.nNewNthBlock);
-        unsigned int coinbaseVin = 0;
-        if (burn > 0) {
-            AppendCoinbaseInput(tx);
-            coinbaseVin = 1;
-            tx.vout.emplace_back(burn, GetScriptForDestination(
-                DecodeDestination(GetParams().IssueAssetBurnAddress())));
-        }
-        CAssetTransfer ownerReturn(schedule.strRootAsset + OWNER_TAG, OWNER_ASSET_AMOUNT);
-        CScript ownerScript = miner;
-        ownerReturn.ConstructTransaction(ownerScript);
-        tx.vout.emplace_back(0, ownerScript);
-        CScript reissueScript = miner;
-        reissue.ConstructTransaction(reissueScript);
-        tx.vout.emplace_back(0, reissueScript);
-        if (burn > 0)
-            tx.vout.emplace_back(50 * COIN, miner);
-        SignPrevout(tx, 0, ownerPrev);
-        if (burn > 0)
-            SignPrevout(tx, coinbaseVin, chain.coinbaseTxns[nextCoinbase - 1]);
-        for (size_t i = 0; i < tx.vout.size(); ++i) {
-            CAssetTransfer transfer;
-            std::string address;
-            if (TransferAssetFromScript(tx.vout[i].scriptPubKey, transfer, address) &&
-                transfer.strName == schedule.strRootAsset + OWNER_TAG) {
-                RememberOwner(schedule.strRootAsset, tx, static_cast<int>(i));
-                break;
-            }
-        }
-        return tx;
+        CMineableSchedule schedule;
+        schedule.strRootAsset = issue.strRootAsset;
+        schedule.strMineableAsset = issue.strMineableAsset;
+        schedule.nTotalQty = issue.nTotalQty;
+        schedule.nPerBlock = issue.nPerBlock;
+        schedule.nNthBlock = issue.nNthBlock;
+        schedule.nResumeHeight = chainActive.Height();
+        schedule.fActive = true;
+        schedule.fAllowExtension = issue.fAllowExtension;
+        schedule.nMaxTotalQty = issue.nMaxTotalQty > 0 ? issue.nMaxTotalQty : issue.nTotalQty;
+        if (!pmineablecache->WriteSchedule(schedule) ||
+            !passets->AddNewAsset(CNewAsset(issue.strMineableAsset, 0, issue.nUnits, 0, 0, ""),
+                                  GetParams().GlobalBurnAddress(), chainActive.Height(), uint256()))
+            throw std::runtime_error("failed to register a mineable schedule");
     }
 
     void MineBlocks(int n)

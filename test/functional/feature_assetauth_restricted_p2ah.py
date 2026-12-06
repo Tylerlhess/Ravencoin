@@ -122,9 +122,11 @@ class AssetAuthRestrictedP2AHTest(RavenTestFramework):
         base = "P2AHGATE"
         restricted = self.setup_restricted(qual, base, 1000)
 
-        p2ah = n0.addassetauthaddress(1, [base + "!"])['address']
+        # A wallet that knows the preimage refuses this transfer, so it learns it afterwards.
+        p2ah = n0.createassetauthaddress(1, [base + "!"])['address']
         self.fund_anchors(base + "!")
         n0.transfer(base + "!", 1, p2ah)
+        n0.addassetauthaddress(1, [base + "!"])
         self.mine()
 
         self.fund_anchors(restricted)

@@ -2,10 +2,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include "assets/assets.h"
 #include "base58.h"
 #include "chainparams.h"
 #include "chainparamsbase.h"
 #include "consensus/validation.h"
+#include "crypto/sha256.h"
 #include "fs.h"
 #include "hash.h"
 #include "pqkey.h"
@@ -676,6 +678,86 @@ BOOST_AUTO_TEST_CASE(pq_only_asset_destination_needs_no_classical_key)
     unrelatedKey.MakeNewKey(true);
     BOOST_CHECK(!retainedPair(unrelatedKey.GetPubKey().GetID(),
                               "pqasset:destination:v2"));
+}
+
+BOOST_AUTO_TEST_CASE(own_asset_ids_and_owner_tokens_are_not_lost)
+{
+    std::unique_ptr<CWallet> wallet = LoadPQWallet("own-asset-id-wallet.dat");
+    LOCK(wallet->cs_wallet);
+
+    // A PQ key the wallet holds: its ID is known with or without a saved descriptor
+    CPQKey pqKey;
+    pqKey.MakeNewKey();
+    BOOST_REQUIRE(wallet->AddPQKeyPubKey(pqKey, pqKey.GetPubKey()));
+    const uint256 keyProgram = pqKey.GetPubKey().GetWitnessProgram();
+    const CKeyID keyID(Hash160(keyProgram.begin(), keyProgram.end()));
+    BOOST_CHECK(wallet->IsOwnAssetID(keyID));
+
+    // A PQ script
+    const CScript witnessScript = CScript() << OP_1 << OP_DROP << OP_TRUE;
+    BOOST_REQUIRE(wallet->AddWitnessV3Script(witnessScript));
+    uint256 scriptProgram;
+    CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(scriptProgram.begin());
+    const CKeyID scriptID(Hash160(scriptProgram.begin(), scriptProgram.end()));
+    BOOST_CHECK(wallet->IsOwnAssetID(scriptID));
+
+    // A P2AH
+    const CAssetAuthPreimage preimage(1, {"ROOT!"});
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+    stream << preimage;
+    BOOST_REQUIRE(wallet->AddAssetAuthPreimage(std::vector<unsigned char>(stream.begin(), stream.end())));
+    const uint256 p2ahProgram = preimage.GetHash();
+    const CKeyID p2ahID(Hash160(p2ahProgram.begin(), p2ahProgram.end()));
+    BOOST_CHECK(wallet->IsOwnAssetID(p2ahID));
+
+    // Unrelated IDs and the real destinations aren't asset IDs
+    CKey classical;
+    classical.MakeNewKey(true);
+    BOOST_CHECK(!wallet->IsOwnAssetID(classical.GetPubKey().GetID()));
+    BOOST_CHECK(!wallet->IsOwnAssetID(WitnessV2PQDestination(keyProgram)));
+    BOOST_CHECK(!wallet->IsOwnAssetID(CAssetAuthID(p2ahProgram)));
+
+    // RVN is refused to an own ID and allowed elsewhere
+    std::string reason;
+    const auto rvn = [](const CTxDestination& dest) { return CTxOut(COIN, GetScriptForDestination(dest)); };
+    for (const CKeyID& id : {keyID, scriptID, p2ahID}) {
+        reason.clear();
+        BOOST_CHECK(!wallet->CheckOutputsNotLost({rvn(id)}, reason));
+        BOOST_CHECK(reason.find("asset ID") != std::string::npos);
+    }
+    BOOST_CHECK(wallet->CheckOutputsNotLost({rvn(classical.GetPubKey().GetID()), rvn(WitnessV2PQDestination(keyProgram)),
+                                             rvn(CAssetAuthID(p2ahProgram))}, reason));
+
+    // An owner token is refused only at a known P2AH that names it
+    const auto held = [](const std::string& name, const uint256& program) {
+        const CKeyID id(Hash160(program.begin(), program.end()));
+        CScript legacy = GetScriptForDestination(id);
+        CAssetTransfer(name, OWNER_ASSET_AMOUNT).ConstructTransaction(legacy);
+        CScript script;
+        BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, script, 4));
+        return CTxOut(0, script);
+    };
+    reason.clear();
+    BOOST_CHECK(!wallet->CheckOutputsNotLost({held("ROOT!", p2ahProgram)}, reason));
+    BOOST_CHECK(reason.find("lock it permanently") != std::string::npos);
+    BOOST_CHECK(wallet->CheckOutputsNotLost({held("OTHER!", p2ahProgram)}, reason));
+    BOOST_CHECK(wallet->CheckOutputsNotLost({held("ROOT", p2ahProgram)}, reason));
+    uint256 unknownProgram;
+    GetRandBytes(unknownProgram.begin(), unknownProgram.size());
+    BOOST_CHECK(wallet->CheckOutputsNotLost({held("ROOT!", unknownProgram)}, reason));
+
+    // Only a P2AH the other named tokens can't satisfy is a lock
+    const auto add = [&wallet](int required, const std::vector<std::string>& names) {
+        const CAssetAuthPreimage multi((uint8_t)required, names);
+        CDataStream multiStream(SER_NETWORK, PROTOCOL_VERSION);
+        multiStream << multi;
+        BOOST_REQUIRE(wallet->AddAssetAuthPreimage(std::vector<unsigned char>(multiStream.begin(), multiStream.end())));
+        return multi.GetHash();
+    };
+    BOOST_CHECK(!wallet->CheckOutputsNotLost({held("ROOT!", add(2, {"OTHER!", "ROOT!"}))}, reason));
+    BOOST_CHECK(wallet->CheckOutputsNotLost({held("ROOT!", add(1, {"OTHER!", "ROOT!"}))}, reason));
+    BOOST_CHECK(wallet->CheckOutputsNotLost({held("ROOT!", add(2, {"OTHER!", "ROOT!", "THIRD!"}))}, reason));
+    BOOST_CHECK(!wallet->CheckOutputsNotLost({held("ROOT!", add(3, {"OTHER!", "ROOT!", "THIRD!"}))}, reason));
 }
 
 BOOST_AUTO_TEST_CASE(protected_asset_destination_pair_survives_key_only_recovery)

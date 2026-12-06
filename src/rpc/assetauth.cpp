@@ -113,6 +113,22 @@ static UniValue PreimageToUniValue(const CAssetAuthPreimage& preimage)
     return result;
 }
 
+/** Warn about each owner asset nobody has issued: whoever issues it first can spend the address. */
+static void AddUnissuedOwnerWarnings(const CAssetAuthPreimage& preimage, UniValue& result)
+{
+    LOCK(cs_main);
+    if (!passets)
+        return;
+    UniValue warnings(UniValue::VARR);
+    for (const std::string& name : preimage.vOwnerAssetNames) {
+        if (!passets->CheckIfAssetExists(name.substr(0, name.size() - 1))) {
+            warnings.push_back(strprintf("Owner asset %s has not been issued. Anyone who issues it can spend from this address", name));
+        }
+    }
+    if (!warnings.empty())
+        result.push_back(Pair("warnings", warnings));
+}
+
 UniValue createassetauthaddress(const JSONRPCRequest& request)
 {
     if (request.fHelp || request.params.size() != 2)
@@ -134,11 +150,13 @@ UniValue createassetauthaddress(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"address\":\"address\",        (string) The P2AH address\n"
-            "  \"hash\":\"hex\",               (string) The hash160 of the preimage\n"
+            "  \"hash\":\"hex\",               (string) The SHA-256 of the preimage, the 32-byte P2AH commitment\n"
             "  \"preimage\":\"hex\",           (string) The serialized preimage. KEEP THIS - it is required to spend\n"
             "  \"nrequired\": n,             (numeric) Number of owner assets that must move to authorize a spend\n"
             "  \"total\": n,                 (numeric) Total number of owner assets committed to\n"
-            "  \"owner_assets\": [...]       (array) The canonical (sorted) owner asset names\n"
+            "  \"owner_assets\": [...],      (array) The canonical (sorted) owner asset names\n"
+            "  \"warnings\": [...]           (array, optional) One entry for each owner asset that has not been issued.\n"
+            "                               Anyone who issues that name can spend from this address\n"
             "}\n"
 
             "\nExamples:\n"
@@ -148,7 +166,9 @@ UniValue createassetauthaddress(const JSONRPCRequest& request)
         );
 
     CAssetAuthPreimage preimage = _createassetauth_preimage(request.params);
-    return PreimageToUniValue(preimage);
+    UniValue result = PreimageToUniValue(preimage);
+    AddUnissuedOwnerWarnings(preimage, result);
+    return result;
 }
 
 UniValue getassetauthinfo(const JSONRPCRequest& request)
@@ -167,7 +187,7 @@ UniValue getassetauthinfo(const JSONRPCRequest& request)
             "\nResult (preimage known):\n"
             "{\n"
             "  \"address\":\"address\",        (string) The P2AH address\n"
-            "  \"hash\":\"hex\",               (string) The hash160 of the preimage\n"
+            "  \"hash\":\"hex\",               (string) The SHA-256 of the preimage, the 32-byte P2AH commitment\n"
             "  \"known\": true,              (boolean) Whether the preimage is known\n"
             "  \"preimage\":\"hex\",           (string) The serialized preimage\n"
             "  \"nrequired\": n,             (numeric) Number of owner assets that must move to authorize a spend\n"
@@ -446,11 +466,13 @@ UniValue addassetauthaddress(const JSONRPCRequest& request)
             "\nResult:\n"
             "{\n"
             "  \"address\":\"address\",        (string) The P2AH address\n"
-            "  \"hash\":\"hex\",               (string) The hash160 of the preimage\n"
+            "  \"hash\":\"hex\",               (string) The SHA-256 of the preimage, the 32-byte P2AH commitment\n"
             "  \"preimage\":\"hex\",           (string) The serialized preimage (also stored in the wallet)\n"
             "  \"nrequired\": n,             (numeric) Number of owner assets that must move to authorize a spend\n"
             "  \"total\": n,                 (numeric) Total number of owner assets committed to\n"
-            "  \"owner_assets\": [...]       (array) The canonical (sorted) owner asset names\n"
+            "  \"owner_assets\": [...],      (array) The canonical (sorted) owner asset names\n"
+            "  \"warnings\": [...]           (array, optional) One entry for each owner asset that has not been issued.\n"
+            "                               Anyone who issues that name can spend from this address\n"
             "}\n"
 
             "\nExamples:\n"
@@ -484,7 +506,9 @@ UniValue addassetauthaddress(const JSONRPCRequest& request)
 
     pwallet->SetAddressBook(id, strAccount, "send");
 
-    return PreimageToUniValue(preimage);
+    UniValue result = PreimageToUniValue(preimage);
+    AddUnissuedOwnerWarnings(preimage, result);
+    return result;
 }
 
 static bool P2AHHolderOfScript(const CScript& scriptPubKey, CAssetAuthID& idOut);
@@ -683,7 +707,7 @@ static std::vector<P2AHOwnerCandidate> CollectP2AHOwnerCandidates(CWallet* pwall
             continue;
 
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
-            if (pwallet->IsSpent(entry.first, i))
+            if (pwallet->IsSpent(entry.first, i) || pwallet->IsLockedCoin(entry.first, i))
                 continue;
 
             const CTxOut& txout = wtx.tx->vout[i];
@@ -890,10 +914,11 @@ UniValue spendassetauth(const JSONRPCRequest& request)
             + AssetAuthActivationWarning() +
             "\nSpends UTXOs held at a P2AH (pay-to-asset-hash) address.\n"
             "\nThe wallet automatically selects the owner asset UTXO(s) needed to authorize the spend.\n"
-            "Key-held authorization roots are moved to fresh addresses. When an owner token is held at a\n"
-            "parent P2AH address (chained authorization), that parent P2AH input is spent and the token is\n"
-            "returned to the same parent P2AH address. The wallet must hold at least nrequired of the owner\n"
+            "Key-held authorization roots return to the same PQ holder, with its anchor. When an owner token is\n"
+            "held at a parent P2AH address (chained authorization), that parent P2AH input is spent and the token\n"
+            "is returned to the same parent P2AH address. The wallet must hold at least nrequired of the owner\n"
             "assets (or be able to reach them through a watched P2AH chain).\n"
+            "Coins locked with lockunspent are not spent.\n"
 
             "\nArguments:\n"
             "1. \"from_address\"     (string, required) The P2AH address to spend from\n"
@@ -905,13 +930,13 @@ UniValue spendassetauth(const JSONRPCRequest& request)
             "    }\n"
             "3. \"preimage\"         (string, optional) The hex preimage. Required if not stored in the wallet.\n"
             "                             A supplied preimage is stored in the wallet so future spends can use it\n"
-            "4. \"change_address\"   (string, optional) Address for RVN/asset change. Defaults to the P2AH address itself\n"
+            "4. \"change_address\"   (string, optional) P2AH or protected asset destination for RVN/asset change. Defaults to the P2AH address itself\n"
 
             "\nResult:\n"
             "{\n"
             "  \"txid\": \"id\",                      (string) The transaction id\n"
             "  \"owner_assets_moved\": [...],       (array) The owner assets used to authorize the spend\n"
-            "  \"owner_asset_destinations\": [...], (array) Where each moved owner asset was sent (fresh key or parent P2AH)\n"
+            "  \"owner_asset_destinations\": [...], (array) Where each moved owner asset was sent (its PQ holder or parent P2AH)\n"
             "  \"fee\": x.xxx                       (numeric) The transaction fee\n"
             "}\n"
 
@@ -1028,6 +1053,10 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     if (vDestOuts.empty())
         throw JSONRPCError(RPC_INVALID_PARAMETER, "No outputs specified");
 
+    std::string strLostOutput;
+    if (!pwallet->CheckOutputsNotLost(vDestOuts, strLostOutput))
+        throw JSONRPCError(RPC_WALLET_ERROR, strLostOutput);
+
     // ---- Resolve authorization inputs (key roots and/or parent P2AH chain) ----
     std::map<std::string, std::vector<COutput> > mapAssetCoins;
     pwallet->AvailableAssets(mapAssetCoins, true, nullptr);
@@ -1057,11 +1086,28 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     if (!ResolveAssetAuth(pwallet, mapAssetCoins, preimage, vKeyAuthInputs, vP2AHAuthInputs,
                           usedP2AHAuth, usedKeyAuth, pqAssetActivationHeight, pqAnchors)) {
         std::string strNeed;
-        for (const auto& name : preimage.vOwnerAssetNames)
+        std::string strNoAnchor;
+        for (const auto& name : preimage.vOwnerAssetNames) {
             strNeed += (strNeed.empty() ? "" : ", ") + name;
+            // A held token with no funded anchor is why the spend fails. Say what to pay.
+            const auto coins = mapAssetCoins.find(name);
+            if (coins == mapAssetCoins.end() || pqAssetActivationHeight < 0)
+                continue;
+            for (const COutput& coin : coins->second) {
+                uint256 program;
+                int nVersion = 0;
+                if (coin.fSpendable &&
+                    GetPQAssetProgramVersion(coin.tx->tx->vout[coin.i].scriptPubKey, program, nVersion) &&
+                    (nVersion == 2 || nVersion == 3) && !pqAnchors.count(program)) {
+                    strNoAnchor += strprintf(" %s needs a funded anchor: send RVN to %s.", name,
+                        EncodeDestination(HolderDestination(nVersion, program)));
+                    break;
+                }
+            }
+        }
         throw JSONRPCError(RPC_WALLET_ERROR,
-            strprintf("Wallet cannot authorize this spend. Need %d of [%s] from keys or a watched P2AH chain",
-                preimage.nRequired, strNeed));
+            strprintf("Wallet cannot authorize this spend. Need %d of [%s] from keys or a watched P2AH chain.%s",
+                preimage.nRequired, strNeed, strNoAnchor));
     }
 
     // ---- Collect P2AH UTXOs at the from address ----
@@ -1081,7 +1127,7 @@ UniValue spendassetauth(const JSONRPCRequest& request)
             CAssetAuthID holder;
             if (!P2AHHolderOfScript(txout.scriptPubKey, holder) || holder != *assetAuthID)
                 continue;
-            if (pwallet->IsSpent(entry.first, i))
+            if (pwallet->IsSpent(entry.first, i) || pwallet->IsLockedCoin(entry.first, i))
                 continue;
             // Never double-select an outpoint already consumed as an
             // authorization link; spending it twice would be invalid and
@@ -1216,7 +1262,8 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         mtx.vout.push_back(out);
     mtx.vout.insert(mtx.vout.end(), returnedAnchors.begin(), returnedAnchors.end());
 
-    // 2. Authorization roots move to fresh keys; chained tokens return to their parent P2AH
+    // 2. Authorization roots return to their PQ holder (or, before activation, move to
+    // fresh keys); chained tokens return to their parent P2AH
     UniValue ownerDestinations(UniValue::VARR);
     UniValue ownerAssetsMoved(UniValue::VARR);
     for (const auto& keyIn : vKeyAuthInputs) {
@@ -1265,6 +1312,8 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         CAmount nChange = assetIn.second - (mapAssetsOut.count(assetIn.first) ? mapAssetsOut.at(assetIn.first) : 0);
         if (nChange > 0) {
             mtx.vout.push_back(CTxOut(0, BuildHeldAssetScript(assetIn.first, nChange, nChangeVersion, changeProgram)));
+            if (changeProgram != *assetAuthID && !pwallet->CheckOutputsNotLost({mtx.vout.back()}, strLostOutput))
+                throw JSONRPCError(RPC_WALLET_ERROR, strLostOutput);
         }
     }
 

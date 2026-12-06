@@ -1565,6 +1565,12 @@ bool CTransaction::VerifyIssueMineable(std::string& strError) const
     if (!CheckIssueMineable(issue, strError))
         return false;
 
+    // A fund share only ever goes to the P2AH of the root's owner token.
+    if (issue.nFundAmt > 0 && !IsMineableFundPrefix(mineableOut->scriptPubKey, issue.strRootAsset)) {
+        strError = "bad-txns-mineable-fund-destination";
+        return false;
+    }
+
     const CAmount expectedBurn = CalculateMineableIssuanceCost(issue);
     bool foundBurn = false;
     for (const auto& out : vout) {
@@ -2112,26 +2118,42 @@ bool MarkPQAnchorsNeedingSighashAll(const CTransaction& tx, const CCoinsViewCach
     return fMarked;
 }
 
-CTxDestination AssetRestrictionDestination(const CScript& assetScript, const CTxDestination& holder)
+/** Before P2AH and the PQ asset rules are both active these shapes have no special
+ *  meaning, and restrictions keep using the 20-byte holder. Changing that earlier
+ *  would split from nodes that don't know these rules. */
+static bool AreP2AHHeldRestrictionsActive(const TxAssetDeploymentContext* pAssetContext)
+{
+    if (pAssetContext)
+        return pAssetContext->fAssetAuthDeployed && pAssetContext->pqAssetActivationHeight >= 0;
+    LOCK(cs_main);
+    return AreAssetAuthDeployed() &&
+           GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus()) >= 0;
+}
+
+CTxDestination AssetRestrictionDestination(const CScript& assetScript, const CTxDestination& holder, const TxAssetDeploymentContext* pAssetContext)
 {
     uint256 program;
     int nVersion = 0;
-    if (GetPQAssetProgramVersion(assetScript, program, nVersion) && nVersion == 4)
+    if (GetPQAssetProgramVersion(assetScript, program, nVersion) && nVersion == 4 &&
+        AreP2AHHeldRestrictionsActive(pAssetContext))
         return CAssetAuthID(program);
     return holder;
 }
 
-std::string AssetRestrictionAddress(const CScript& assetScript, const std::string& holderAddress)
+std::string AssetRestrictionAddress(const CScript& assetScript, const std::string& holderAddress, const TxAssetDeploymentContext* pAssetContext)
 {
     uint256 program;
     int nVersion = 0;
-    if (GetPQAssetProgramVersion(assetScript, program, nVersion) && nVersion == 4)
+    if (GetPQAssetProgramVersion(assetScript, program, nVersion) && nVersion == 4 &&
+        AreP2AHHeldRestrictionsActive(pAssetContext))
         return EncodeDestination(CAssetAuthID(program));
     return holderAddress;
 }
 
-std::string AssetRestrictionAddressInTx(const CTransaction& tx, const std::string& holderAddress)
+std::string AssetRestrictionAddressInTx(const CTransaction& tx, const std::string& holderAddress, const TxAssetDeploymentContext* pAssetContext)
 {
+    if (!AreP2AHHeldRestrictionsActive(pAssetContext))
+        return holderAddress;
     for (const CTxOut& out : tx.vout) {
         uint256 program;
         int nVersion = 0;
@@ -6943,7 +6965,7 @@ bool ContextualCheckReissueAsset(CAssetsCache* assetCache, const CReissueAsset& 
             if (fNotFound) {
                 CNullAssetTxVerifierString current_verifier;
                 if (assetCache->GetAssetVerifierStringIfExists(reissue_asset.strName, current_verifier)) {
-                    if (!ContextualCheckVerifierString(assetCache, current_verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress), strError, nullptr,
+                    if (!ContextualCheckVerifierString(assetCache, current_verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress, pAssetContext), strError, nullptr,
                             pAssetContext ? pAssetContext->fAssetAuthDeployed : AreAssetAuthDeployed()))
                         return false;
                 } else {
@@ -6954,7 +6976,7 @@ bool ContextualCheckReissueAsset(CAssetsCache* assetCache, const CReissueAsset& 
                     return false;
                 }
             } else {
-                if (!ContextualCheckVerifierString(assetCache, new_verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress), strError, nullptr,
+                if (!ContextualCheckVerifierString(assetCache, new_verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress, pAssetContext), strError, nullptr,
                         pAssetContext ? pAssetContext->fAssetAuthDeployed : AreAssetAuthDeployed()))
                     return false;
             }

@@ -61,8 +61,10 @@ class AssetAuthFixesTest(RavenTestFramework):
         self.fund_anchors("CYCA")
 
         # self-cycle: P2AH address whose own preimage names CYCA!, holding CYCA!
-        x = n0.addassetauthaddress(1, ["CYCA!"])['address']
+        # A wallet that knows the preimage refuses this transfer, so it learns it afterwards.
+        x = n0.createassetauthaddress(1, ["CYCA!"])['address']
         n0.transfer("CYCA!", 1, x)
+        n0.addassetauthaddress(1, ["CYCA!"])
         n0.sendtoaddress(x, 1)
         self.mine()
         # A cycle has no PQ root: the resolver has to terminate and refuse
@@ -129,8 +131,10 @@ class AssetAuthFixesTest(RavenTestFramework):
         self.issue_root("QTFW")
         self.fund_anchors("QTFW!", "#QTFX")
 
-        p2ah = n0.addassetauthaddress(1, ["QTFW!"])['address']
+        # A wallet that knows the preimage refuses this transfer, so it learns it afterwards.
+        p2ah = n0.createassetauthaddress(1, ["QTFW!"])['address']
         n0.transfer("QTFW!", 1, p2ah)
+        n0.addassetauthaddress(1, ["QTFW!"])
         self.mine()
 
         # P2AH addresses use typed null-data; tagging must succeed after assetauth is active

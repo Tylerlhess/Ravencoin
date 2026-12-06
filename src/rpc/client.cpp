@@ -41,7 +41,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "issuequalifierasset", 4, "has_ipfs" },
     { "reissuerestrictedasset", 1, "qty" },
     { "reissuerestrictedasset", 3, "change_verifier" },
-    { "reissuerestrictedasset", 6, "new_unit" },
+    { "reissuerestrictedasset", 6, "new_units" },
     { "reissuerestrictedasset", 7, "reissuable" },
     { "issueunique", 1, "asset_tags"},
     { "issueunique", 2, "ipfs_hashes"},

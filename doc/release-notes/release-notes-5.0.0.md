@@ -162,6 +162,26 @@ not list distribution records or expose stored batch transaction IDs, and
 the same request parameters cannot be submitted again as a duplicate.
 Retain the originating wallet, logs, and request details for reconciliation.
 
+## Reward distributions and PQ holders
+
+A snapshot now records the form each holder's coins of the asset had at the
+snapshot height, so a PQ key, PQ script or P2AH holder is paid at its real
+destination even after moving everything. An ID shown with two different forms,
+or with no coin at all, has no provable destination. Its share is withheld, not
+sent to the P2PKH encoding of its holder ID, and stays with the distributor. The
+format of the `rewards/assetsnapshot` database changed: a snapshot taken by an
+earlier version can no longer be read, so pay out from a new snapshot.
+
+A share under the dust limit no longer stops the payout. It isn't sent and
+stays with the distributor. `getdistributestatus` lists both kinds under
+`Skipped Dust` and `Withheld`. A status of 2 says that what could be sent
+confirmed, so check these lists to know what remains owed. Status 11 means there
+was nobody to pay.
+
+`distributereward` trims each entry of `exception_addresses` and accepts a
+holder ID, a PQ key or PQ script address, a descriptor or a P2AH address. An
+entry it can't read is now an error, and no distribution is created.
+
 ## Node-only GUI
 
 The Qt GUI now starts with `-disablewallet` without accessing the
@@ -225,28 +245,33 @@ Assets at partly owned or timelocked scripts are watch-only and move through raw
 transactions. Back up the wallet file: `dumpwallet` doesn't export witness
 scripts or P2AH preimages, and the coins can't be spent without them.
 
-Mineable schedules now record their fund's holder form. Nodes that already hold
-schedules, such as testnet nodes, must restart with `-reindex`.
+A mineable schedule can't change once set. Rate, `nth_block`, fund share and
+units are fixed at issue. It can be partly paid for: extensions fund more periods
+at the same rate, up to the maximum, and burn for them. When funded periods run
+out the schedule is on hold: matured periods stay claimable, nothing accrues, and
+that time is not paid out later. `getmineableaccrual` shows `funded_periods` and
+`on_hold`.
 
-## Reward distributions and PQ holders
+The fund share always goes to the 1-of-1 P2AH over the root's owner token, derived
+in consensus. Losing `ROOT!` strands it permanently. Every issue and extension must
+spend a `ROOT!` that is already at a PQ key, PQ script or P2AH, so a classical
+token has to migrate first, and schedules are refused until the PQ asset rules are
+active.
 
-A snapshot now records the form each holder's coins of the asset had at the
-snapshot height, so a PQ key, PQ script or P2AH holder is paid at its real
-destination even after moving everything. An ID shown with two different forms,
-or with no coin at all, has no provable destination. Its share is withheld, not
-sent to the P2PKH encoding of its holder ID, and stays with the distributor. The
-format of the `rewards/assetsnapshot` database changed: a snapshot taken by an
-earlier version can no longer be read, so pay out from a new snapshot.
+The rules and the stored schedule format changed. A chain that already holds
+schedules, such as a test chain, has to be reset.
 
-A share under the dust limit no longer stops the payout. It isn't sent and
-stays with the distributor. `getdistributestatus` lists both kinds under
-`Skipped Dust` and `Withheld`. A status of 2 says that what could be sent
-confirmed, so check these lists to know what remains owed. Status 11 means there
-was nobody to pay.
+## RPC output change for protected asset outputs
 
-`distributereward` trims each entry of `exception_addresses` and accepts a
-holder ID, a PQ key or PQ script address, a descriptor or a P2AH address. An
-entry it can't read is now an error, and no distribution is created.
+Decoded protected asset outputs (`OP_1 OP_1`, `OP_1 OP_3`, `OP_1 OP_4`) in
+`getrawtransaction`, `decoderawtransaction`, `decodescript`, `gettxout`, `getblock`
+and REST now show the real holder in `addresses`: `assetID|PQ address`, or the P2AH
+address. The 20-byte ID that used to be there is the new `holder_id` field. **Software that reads
+`addresses` for these outputs needs updating.** Tag and freeze RPCs, snapshots and
+`listaddressesbyasset` still use the holder ID, and `getsnapshot` adds
+`"address_form": "holder_id"`. A holder ID has no private key, and RVN paid to it is
+lost, so a wallet refuses to pay one of its own, as a payment, as change or with
+`generatetoaddress`. `validateaddress` marks it `isassetid`.
 
 ## Other changes
 

@@ -276,9 +276,27 @@ void ScriptPubKeyToUniv(const CScript& scriptPubKey,
     }
      /** RVN END */
 
+    // RIP-25: ExtractDestinations gives a protected asset output's 20-byte holder
+    // ID as a P2PKH address. No key exists for it and RVN paid to it is lost, so
+    // show the real holder here and keep the ID, which tags, freezes and snapshots
+    // use, as holder_id.
+    uint256 holderProgram;
+    int nHolderVersion = 0;
+    std::string holder;
+    const CKeyID* holderID = addresses.size() == 1 ? boost::get<CKeyID>(&addresses[0]) : nullptr;
+    if (holderID && GetPQAssetProgramVersion(scriptPubKey, holderProgram, nHolderVersion) && nHolderVersion >= 2 &&
+        *holderID == CKeyID(Hash160(holderProgram.begin(), holderProgram.end()))) {
+        holder = EncodeProtectedAssetDestination(nHolderVersion, holderProgram);
+    }
+
     UniValue a(UniValue::VARR);
-    for (const CTxDestination& addr : addresses) {
-        a.push_back(EncodeDestination(addr));
+    if (!holder.empty()) {
+        a.push_back(holder);
+        out.pushKV("holder_id", EncodeDestination(addresses[0]));
+    } else {
+        for (const CTxDestination& addr : addresses) {
+            a.push_back(EncodeDestination(addr));
+        }
     }
     out.pushKV("addresses", a);
 }

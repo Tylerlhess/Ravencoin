@@ -240,6 +240,11 @@ UniValue validateaddress(const JSONRPCRequest& request)
             "  \"ismine\" : true|false,        (boolean) If the address is yours or not\n"
             "  \"iswatchonly\" : true|false,   (boolean) If the address is watchonly\n"
             "  \"isscript\" : true|false,      (boolean) If the key is a script\n"
+            "  \"ispqaddress\" : true,         (boolean, optional) The address is a post-quantum key (witness v2)\n"
+            "  \"ispqscript\" : true,          (boolean, optional) The address is a post-quantum script (witness v3)\n"
+            "  \"isassetauth\" : true,         (boolean, optional) The address is a P2AH (witness v4)\n"
+            "  \"witness_version\" : n,        (numeric, optional) The witness version of a v2, v3 or v4 address\n"
+            "  \"witness_program\" : \"hex\",  (string, optional) The 32-byte witness program of a v2, v3 or v4 address\n"
             "  \"script\" : \"type\"             (string, optional) The output script type. Possible types: nonstandard, pubkey, pubkeyhash, scripthash, multisig, nulldata, witness_v0_keyhash, witness_v0_scripthash\n"
             "  \"hex\" : \"hex\",                (string, optional) The redeemscript for the p2sh address\n"
             "  \"addresses\"                   (string, optional) Array of addresses associated with the known redeemscript\n"
@@ -254,6 +259,7 @@ UniValue validateaddress(const JSONRPCRequest& request)
             "  \"timestamp\" : timestamp,        (number, optional) The creation time of the key if available in seconds since epoch (Jan 1 1970 GMT)\n"
             "  \"hdkeypath\" : \"keypath\"       (string, optional) The HD keypath if the key is HD and available\n"
             "  \"hdmasterkeyid\" : \"<hash160>\" (string, optional) The Hash160 of the HD master pubkey\n"
+            "  \"isassetid\" : true,             (boolean, optional) The address is the holder ID half of an asset destination in this wallet. It has no private key: never pay RVN to it\n"
             "}\n"
             "\nExamples:\n"
             + HelpExampleCli("validateaddress", "\"1PSSGeFHDnKNxiEyFrD1wcEaHr9hrQDDWc\"")
@@ -287,6 +293,9 @@ UniValue validateaddress(const JSONRPCRequest& request)
         ret.push_back(Pair("iswatchonly", bool(mine & ISMINE_WATCH_ONLY)));
         UniValue detail = boost::apply_visitor(DescribeAddressVisitor(pwallet), dest);
         ret.pushKVs(detail);
+        if (pwallet && pwallet->IsOwnAssetID(dest)) {
+            ret.push_back(Pair("isassetid", true));
+        }
         if (pwallet && pwallet->mapAddressBook.count(dest)) {
             ret.push_back(Pair("account", pwallet->mapAddressBook[dest].name));
         }
@@ -771,6 +780,40 @@ bool getAddressesFromParams(const UniValue& params, std::vector<std::pair<uint16
     return true;
 }
 
+//! The address index keeps only Hash160 of a P2AH's program, which can't be turned back
+//! into its address. A query knows the addresses it asked about, so it can name those;
+//! any other P2AH keeps the index label.
+static std::map<uint160, std::string> RequestedP2AHAddresses(const UniValue& params)
+{
+    std::vector<std::string> requested;
+    if (params[0].isStr()) {
+        requested.push_back(params[0].get_str());
+    } else if (params[0].isObject()) {
+        for (const UniValue& value : find_value(params[0].get_obj(), "addresses").getValues())
+            requested.push_back(value.get_str());
+    }
+    std::map<uint160, std::string> result;
+    for (const std::string& str : requested) {
+        CKeyID assetID;
+        uint256 program;
+        int nVersion = 0;
+        if (DecodeProtectedAssetDestination(str, assetID, program, nVersion) && nVersion == 4)
+            result[uint160(assetID)] = str;
+    }
+    return result;
+}
+
+//! getAddressFromIndex, naming a P2AH the query asked about.
+static bool getAddressFromIndex(const int &type, const uint160 &hash, const std::map<uint160, std::string>& p2ahAddresses, std::string &address)
+{
+    const auto it = p2ahAddresses.find(hash);
+    if (it != p2ahAddresses.end()) {
+        address = it->second;
+        return true;
+    }
+    return getAddressFromIndex(type, hash, address);
+}
+
 bool heightSort(std::pair<CAddressUnspentKey, CAddressUnspentValue> a,
                 std::pair<CAddressUnspentKey, CAddressUnspentValue> b) {
     return a.second.blockHeight < b.second.blockHeight;
@@ -791,7 +834,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "},\n"
@@ -799,7 +842,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
             "\nResult:\n"
             "[\n"
             "  {\n"
-            "    \"address\"  (string) The base58check encoded address\n"
+            "    \"address\"  (string) The address\n"
             "    \"assetName\"  (string) The name of the associated asset (RVN for Ravencoin)\n"
             "    \"txid\"  (string) The related txid\n"
             "    \"index\"  (number) The related input or output index\n"
@@ -821,6 +864,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
     if (!getAddressesFromParams(request.params, addresses)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
+    const std::map<uint160, std::string> p2ahAddresses = RequestedP2AHAddresses(request.params);
 
     bool includeAssets = false;
     if (request.params.size() > 1) {
@@ -851,7 +895,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
          it != indexes.end(); it++) {
 
         std::string address;
-        if (!getAddressFromIndex(it->first.type, it->first.addressBytes, address)) {
+        if (!getAddressFromIndex(it->first.type, it->first.addressBytes, p2ahAddresses, address)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type");
         }
 
@@ -882,7 +926,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ],\n"
             "  \"chainInfo\",  (boolean, optional, default false) Include chain info with results\n"
@@ -891,7 +935,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
             "\nResult\n"
             "[\n"
             "  {\n"
-            "    \"address\"  (string) The address base58check encoded\n"
+            "    \"address\"  (string) The address\n"
             "    \"assetName\" (string) The asset associated with the UTXOs (RVN for Ravencoin)\n"
             "    \"txid\"  (string) The output txid\n"
             "    \"height\"  (number) The block height\n"
@@ -927,6 +971,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
     if (!getAddressesFromParams(request.params, addresses)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
+    const std::map<uint160, std::string> p2ahAddresses = RequestedP2AHAddresses(request.params);
 
     std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue> > unspentOutputs;
 
@@ -949,7 +994,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
     for (std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue> >::const_iterator it=unspentOutputs.begin(); it!=unspentOutputs.end(); it++) {
         UniValue output(UniValue::VOBJ);
         std::string address;
-        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, address)) {
+        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, p2ahAddresses, address)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type");
         }
 
@@ -994,7 +1039,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "  \"start\" (number) The start block height\n"
@@ -1010,7 +1055,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
             "    \"txid\"  (string) The related txid\n"
             "    \"index\"  (number) The related input or output index\n"
             "    \"height\"  (number) The block height\n"
-            "    \"address\"  (string) The base58check encoded address\n"
+            "    \"address\"  (string) The address\n"
             "  }\n"
             "]\n"
             "\nExamples:\n"
@@ -1057,6 +1102,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
     if (!getAddressesFromParams(request.params, addresses)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
+    const std::map<uint160, std::string> p2ahAddresses = RequestedP2AHAddresses(request.params);
 
     std::vector<std::pair<CAddressIndexKey, CAmount> > addressIndex;
 
@@ -1076,7 +1122,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
 
     for (std::vector<std::pair<CAddressIndexKey, CAmount> >::const_iterator it=addressIndex.begin(); it!=addressIndex.end(); it++) {
         std::string address;
-        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, address)) {
+        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, p2ahAddresses, address)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type");
         }
 
@@ -1132,7 +1178,7 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses:\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "},\n"
@@ -1247,7 +1293,7 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "  \"start\" (number, optional) The start block height\n"

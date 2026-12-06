@@ -103,10 +103,32 @@ default.
 Address-index RPCs (`getaddressutxos`, `getaddressbalance`, `getaddressdeltas`)
 accept a P2AH address or an `assetID|PQ address` destination, and
 `listassetbalancesbyaddress` accepts a P2AH address. A P2AH's native RVN is indexed as type 3 and its held assets as type
-1, both under `Hash160(program)`, so results show that ID rather than the bech32m
-address. Native witness-v2 and v3 RVN is not in the address index.
+1, both under `Hash160(program)`. `getaddressutxos`, `getaddressdeltas` and
+`getaddressmempool` name a P2AH by the address the query gave. The index can't turn
+the hash back into an address, so a view with no such address, like an input's
+`address` with `-spentindex`, shows the label `p2ah-index:<hash>`. Native witness-v2
+and v3 RVN is not in the address index.
+
+Decoders (`getrawtransaction`, `decoderawtransaction`, `decodescript`, `gettxout`)
+show the real holder of a protected asset output in `addresses`: `assetID|PQ address`,
+or the P2AH address. The 20-byte ID is in `holder_id`, the form tag and freeze RPCs
+take. `listaddressesbyasset` and `getsnapshot` stay keyed by holder ID.
+
+A wallet refuses to send an owner token to a P2AH whose preimage it knows when the
+other tokens the P2AH names can't reach `nRequired` without it, because the token and
+everything at that P2AH would be locked permanently. A 1-of-2 naming the token is
+allowed, since the other token can still spend it. This covers `transfer`,
+`issue`, `spendassetauth` and any other wallet path that builds its outputs, including
+`fundrawtransaction`. Consensus doesn't refuse it, so a hand-built transaction, or a
+P2AH whose preimage isn't in the wallet, is not covered.
 
 ## Known limitations
+
+- A P2AH over an owner asset nobody has issued can be spent by whoever issues that
+  name first. Anyone can issue an unissued name, so RVN sent to such an address can
+  be taken. `createassetauthaddress` and `addassetauthaddress` still build the
+  address, which is useful for testing address rules, and return a `warnings` array
+  naming each unissued owner asset. Issue the asset before funding the address.
 
 - A P2AH is only as strong as its root. An owner token moved out of a classical
   pre-activation output with ECDSA becomes a valid root once it's in protected
