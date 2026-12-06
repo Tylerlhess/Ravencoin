@@ -844,7 +844,7 @@ BOOST_FIXTURE_TEST_SUITE(script_standard_tests, BasicTestingSetup)
 
         for (const CScript& legacy : {transfer, owner, reissue}) {
             CScript pqOnly;
-            BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, pqOnly));
+            BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, pqOnly, 2));
             uint256 parsed;
             BOOST_REQUIRE(IsPQOnlyAssetScript(pqOnly, parsed));
             BOOST_CHECK(parsed == program);

@@ -138,6 +138,15 @@ bool GenerateDistributionList(const CRewardSnapshot& p_rewardSnapshot, std::vect
     //  Remove exception addresses & amounts from the list
     std::set<std::string> exceptionAddressSet;
     boost::split(exceptionAddressSet, p_rewardSnapshot.strExceptionAddresses, boost::is_any_of(ADDRESS_COMMA_DELIMITER));
+    // Snapshots list holders by 20-byte ID. Users know a P2AH by its own address and a
+    // PQ holder by its descriptor, so accept those as well.
+    const std::set<std::string> exceptionsAsGiven = exceptionAddressSet;
+    for (const std::string& exception : exceptionsAsGiven) {
+        CKeyID holderID;
+        uint256 holderProgram;
+        if (DecodeProtectedAssetDestination(exception, holderID, holderProgram))
+            exceptionAddressSet.insert(EncodeDestination(holderID));
+    }
 
     std::set<OwnerAndAmount> nonExceptionOwnerships;
     CAmount totalAmtOwned = 0;
@@ -297,9 +306,14 @@ void DistributeRewardSnapshot(CWallet * p_wallet, const CRewardSnapshot& p_rewar
  * holder's PQ address (RVN) or PQ-only asset descriptor (assets).
  * Addresses not found here keep the legacy P2PKH payout.
  */
-static std::map<CKeyID, uint256> CollectPQHolderPrograms()
+struct PQHolder {
+    int nVersion;     //!< 2 PQ key, 3 PQ script, 4 P2AH
+    uint256 program;
+};
+
+static std::map<CKeyID, PQHolder> CollectPQHolderPrograms()
 {
-    std::map<CKeyID, uint256> programs;
+    std::map<CKeyID, PQHolder> programs;
     FlushStateToDisk();
     std::unique_ptr<CCoinsViewCursor> pcursor(pcoinsdbview->Cursor());
     while (pcursor->Valid()) {
@@ -308,20 +322,31 @@ static std::map<CKeyID, uint256> CollectPQHolderPrograms()
         if (pcursor->GetKey(key) && pcursor->GetValue(coin)) {
             const CScript& script = coin.out.scriptPubKey;
             uint256 program;
-            if (IsPQOnlyAssetScript(script, program)) {
-                // OP_1 OP_1 <20-byte assetID> OP_DROP OP_DROP ...
-                programs[CKeyID(uint160(std::vector<unsigned char>(script.begin() + 3, script.begin() + 23)))] = program;
+            int nVersion = 0;
+            if (IsPQOnlyAssetScript(script, program) && GetPQAssetProgramVersion(script, program, nVersion)) {
+                // OP_1 OP_x <20-byte assetID> OP_DROP OP_DROP ...
+                programs[CKeyID(uint160(std::vector<unsigned char>(script.begin() + 3, script.begin() + 23)))] = {nVersion, program};
             } else {
                 CTxDestination dest;
                 if (ExtractDestination(script, dest)) {
                     if (const WitnessV2PQDestination* pq = boost::get<WitnessV2PQDestination>(&dest))
-                        programs[CKeyID(Hash160(pq->witnessProgram.begin(), pq->witnessProgram.end()))] = pq->witnessProgram;
+                        programs[CKeyID(Hash160(pq->witnessProgram.begin(), pq->witnessProgram.end()))] = {2, pq->witnessProgram};
                 }
             }
         }
         pcursor->Next();
     }
     return programs;
+}
+
+//! The native output that pays a holder RVN: paying a script or P2AH hash as a PQ key would burn it.
+static CTxDestination NativeDestinationOfHolder(const PQHolder& holder)
+{
+    if (holder.nVersion == 3)
+        return WitnessV3PQScriptDestination(holder.program);
+    if (holder.nVersion == 4)
+        return CAssetAuthID(holder.program);
+    return WitnessV2PQDestination(holder.program);
 }
 
 bool BuildTransaction(
@@ -375,7 +400,7 @@ bool BuildTransaction(
 
 
     //  Handle payouts using RVN differently from those using an asset
-    const std::map<CKeyID, uint256> pqPrograms = CollectPQHolderPrograms();
+    const std::map<CKeyID, PQHolder> pqPrograms = CollectPQHolderPrograms();
 
     if (p_rewardSnapshot.strDistributionAsset == "RVN") {
         // Check amount
@@ -400,7 +425,7 @@ bool BuildTransaction(
             if (const CKeyID* keyID = boost::get<CKeyID>(&dest)) {
                 auto it = pqPrograms.find(*keyID);
                 if (it != pqPrograms.end())
-                    dest = WitnessV2PQDestination(it->second);
+                    dest = NativeDestinationOfHolder(it->second);
             }
             CScript scriptPubKey = GetScriptForDestination(dest);
             CRecipient recipient = {scriptPubKey, p_pendingPayments[i].amount, false};
@@ -461,7 +486,7 @@ bool BuildTransaction(
             if (const CKeyID* keyID = boost::get<CKeyID>(&holderDest)) {
                 auto it = pqPrograms.find(*keyID);
                 if (it != pqPrograms.end())
-                    strDestination = EncodePQAssetDestination(*keyID, it->second);
+                    strDestination = EncodeProtectedAssetDestination(it->second.nVersion, it->second.program);
             }
             vDestinations.emplace_back(std::make_pair(
                     CAssetTransfer(p_rewardSnapshot.strDistributionAsset, p_pendingPayments[i].amount, DecodeAssetData(""), 0), strDestination));

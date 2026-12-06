@@ -324,6 +324,8 @@ public :
     //! Returns true if an asset with the name exists, and it was able to get the asset metadata from database
     bool GetAssetMetaDataIfExists(const std::string &name, CNewAsset &asset);
     bool GetAssetMetaDataIfExists(const std::string &name, CNewAsset &asset, int& nHeight, uint256& blockHash);
+    //! As issued, ignoring any reissue not yet saved to disk
+    bool GetIssuedAssetMetaData(const std::string &name, CNewAsset &asset, int& nHeight, uint256& blockHash);
 
     //! Returns true if the Asset Verifier String was found for an asset_name, if fSkipTempCache is true, it will only search passets pointer and databases
     bool GetAssetVerifierStringIfExists(const std::string &name, CNullAssetTxVerifierString& verifier, bool fSkipTempCache = false);
@@ -615,7 +617,9 @@ std::string EncodeContextualAssetDestination(const CScript& script,
 /** Tag a canonical legacy P2PKH asset output for the dependent PQ asset rule. */
 bool BuildPQAssetTaggedScript(const CScript& legacyScript, const uint256& program, CScript& taggedScript);
 /** Replace legacy asset ownership with a PQ-only, anchor-protected prefix. */
-bool BuildPQOnlyAssetScript(const CScript& legacyScript, const uint256& program, CScript& pqOnlyScript, int nVersion = 2);
+/** nVersion is the holder form: 2 PQ key, 3 PQ script, 4 P2AH. It has no default: writing a script program
+ *  in key form makes the output permanently unspendable. */
+bool BuildPQOnlyAssetScript(const CScript& legacyScript, const uint256& program, CScript& pqOnlyScript, int nVersion);
 
 bool GetBestAssetAddressAmount(CAssetsCache& cache, const std::string& assetName, const std::string& address);
 

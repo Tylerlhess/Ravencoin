@@ -15,6 +15,7 @@
 
 CMineableSchedule::CMineableSchedule()
 {
+    nFundHolderForm = 0;
     strRootAsset.clear();
     strMineableAsset.clear();
     nTotalQty = 0;
@@ -450,6 +451,24 @@ bool ContextualCheckReissueMineableTx(const CTransaction& tx, CMineableAssetsVie
 }
 
 
+/** Holder form byte of the schedule output in a mineable issue or extension. */
+static unsigned char FundHolderFormFromTx(const CTransaction& tx)
+{
+    for (const CTxOut& out : tx.vout) {
+        if ((IsScriptIssueMineableAsset(out.scriptPubKey) || IsScriptReissueMineableAsset(out.scriptPubKey)) &&
+            out.scriptPubKey.size() > 1)
+            return out.scriptPubKey[1];
+    }
+    return 0;
+}
+
+//! Whether a coinbase asset output pays this schedule's fund: same holder and same form.
+static bool IsFundClaimOutput(const CMineableSchedule& schedule, const CTxOut& out, const std::string& address)
+{
+    return address == schedule.strFundAddress && out.scriptPubKey.size() > 1 &&
+           out.scriptPubKey[1] == schedule.nFundHolderForm;
+}
+
 bool RegisterMineableScheduleFromTx(const CTransaction& tx, int nHeight, const uint256& blockHash,
                                     CMineableAssetsView& db, CAssetsCache* assetsCache)
 {
@@ -477,6 +496,7 @@ bool RegisterMineableScheduleFromTx(const CTransaction& tx, int nHeight, const u
     schedule.fAllowExtension = issue.fAllowExtension;
     schedule.nMaxTotalQty = issue.nMaxTotalQty > 0 ? issue.nMaxTotalQty : issue.nTotalQty;
     schedule.strFundAddress = address;
+    schedule.nFundHolderForm = FundHolderFormFromTx(tx);
 
     if (!assetsCache)
         return false;
@@ -511,8 +531,10 @@ bool ExtendMineableScheduleFromTx(const CTransaction& tx, int nHeight, CMineable
 
     if (!ApplyScheduleExtension(schedule, reissue.nAddQty, reissue.nNewNthBlock, strError))
         return false;
-    if (!address.empty())
+    if (!address.empty()) {
         schedule.strFundAddress = address;
+        schedule.nFundHolderForm = FundHolderFormFromTx(tx);
+    }
 
     (void)nHeight;
     return db.WriteSchedule(schedule);
@@ -669,7 +691,7 @@ bool ValidateMineableCoinbaseClaims(const CTransaction& coinbase, int nHeight,
             return state.DoS(100, false, REJECT_INVALID, "bad-mineable-owner-address");
         }
 
-        if (expectedFund > 0 && address == schedule.strFundAddress) {
+        if (expectedFund > 0 && IsFundClaimOutput(schedule, out, address)) {
             fundByAsset[transfer.strName] += transfer.nAmount;
         } else {
             if (minerByAsset.count(transfer.strName)) {
@@ -744,7 +766,7 @@ bool ApplyMineableCoinbaseClaims(const CTransaction& coinbase, int nHeight,
                 continue;
             if (t.strName != transfer.strName)
                 continue;
-            if (schedule.GetAccruedFundAmount() > 0 && addr == schedule.strFundAddress)
+            if (schedule.GetAccruedFundAmount() > 0 && IsFundClaimOutput(schedule, claimOut, addr))
                 continue;
             claimedMiner = t.nAmount;
             break;

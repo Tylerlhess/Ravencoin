@@ -433,10 +433,11 @@ UniValue sendmessage(const JSONRPCRequest& request) {
     ExtractDestination(tokenScript, dest);
     std::string address = EncodeDestination(dest);
     uint256 tokenProgram;
-    if (IsPQOnlyAssetScript(tokenScript, tokenProgram)) {
-        // OP_1 OP_1 <20-byte assetID> OP_DROP OP_DROP ...
-        const CKeyID assetID(uint160(std::vector<unsigned char>(tokenScript.begin() + 3, tokenScript.begin() + 23)));
-        address = EncodePQAssetDestination(assetID, tokenProgram);
+    int nTokenVersion = 0;
+    if (IsPQOnlyAssetScript(tokenScript, tokenProgram) &&
+        GetPQAssetProgramVersion(tokenScript, tokenProgram, nTokenVersion)) {
+        // OP_1 OP_x <20-byte assetID> OP_DROP OP_DROP ...: back to the same holder and form
+        address = EncodeProtectedAssetDestination(nTokenVersion, tokenProgram);
     }
 
     vTransfers.emplace_back(std::make_pair(CAssetTransfer(asset_name, OWNER_ASSET_AMOUNT, DecodeAssetData(ipfs_hash), expire_time), address));

@@ -5,7 +5,7 @@ https://ravencoin.org
 
 ---
 
-## RIP-25: Post-Quantum Signatures (4.8.1 Candidate)
+## RIP-25: Post-Quantum Signatures (5.0.0 Candidate)
 
 This branch proposes [RIP-25](doc/RIP-0025-PQ-Signatures.md) ([GitHub Issue #1280](https://github.com/RavenProject/Ravencoin/issues/1280)), which adds **quantum-resistant native RVN transaction signing** using ML-DSA-44 (FIPS 204). The 4.8.1 candidate adds a separate bit-13 rule for new asset and owner-token outputs.
 
@@ -61,9 +61,9 @@ cd .. && ./autogen.sh
 make -j$(nproc)
 ```
 
-### 4.8.1 candidate status
+### 5.0.0 candidate status
 
-This branch proposes a Core 4.8.1 candidate based on Core 4.8.0. Official
+This branch proposes a Core 5.0.0 candidate based on Core 4.8.0. Official
 release qualification and the bit-12 rollout decision are still pending. The
 native-RVN witness-v2 implementation
 includes consensus, wallet, signing, policy, address encoding, and ML-DSA-44
@@ -87,7 +87,7 @@ funding does not select that anchor automatically.
 
 Release qualification and the remaining operator decisions are tracked in
 the [security remediation register](doc/RIP-0025-v4.8-security-remediation-register.md)
-and [4.8.1 release notes](doc/release-notes/release-notes-4.8.1.md).
+and [5.0.0 release notes](doc/release-notes/release-notes-5.0.0.md).
 FINDING-067 remains open for the bit 12 rollout decision and release steps.
 The KAWPOW checkpoint and concurrent hashing corrections are recorded as
 FINDING-195 and FINDING-196. The official PR checkpoint `c63cad804`

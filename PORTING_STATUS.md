@@ -1,4 +1,6 @@
-# RIP-25 Core 4.8.1 candidate status
+# RIP-25 Core 5.0.0 candidate status
+
+This work was first proposed as 4.8.1, and the links below use that name.
 
 The current native-RVN and asset PQ candidate is maintained in [ALENOC/Ravencoin PR #14](https://github.com/ALENOC/Ravencoin/pull/14). [RavenProject PR #1330](https://github.com/RavenProject/Ravencoin/pull/1330) proposes the code against official master. The original [RavenProject PR #1281](https://github.com/RavenProject/Ravencoin/pull/1281) remains a historical native-RVN proposal with its published branch unchanged.
 

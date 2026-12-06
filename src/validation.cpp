@@ -1037,6 +1037,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             mapReissuedTx.insert(std::make_pair(out.second, out.first));
         }
 
+        // The transaction is already in the pool here, so a refusal has to take it out,
+        // or it would be reported as refused and still be mined.
+        const auto refuseAdded = [&](const std::string& reason) {
+            pool.removeRecursive(tx, MemPoolRemovalReason::CONFLICT);
+            return state.DoS(0, false, REJECT_INVALID, reason);
+        };
+
         if (AreAssetsDeployed()) {
             for (auto out : tx.vout) {
                 if (out.scriptPubKey.IsAssetScript()) {
@@ -1064,14 +1071,14 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                     if (GlobalAssetNullDataFromScript(out.scriptPubKey, globalNullData)) {
                         if (globalNullData.flag == 1) {
                             if (pool.mapGlobalFreezingAssetTransactions.count(globalNullData.asset_name)) {
-                                return state.DoS(0, false, REJECT_INVALID, "bad-txns-global-freeze-already-in-mempool");
+                                return refuseAdded("bad-txns-global-freeze-already-in-mempool");
                             } else {
                                 pool.mapGlobalFreezingAssetTransactions[globalNullData.asset_name].insert(tx.GetHash());
                                 pool.mapHashGlobalFreezingAssetTransactions[tx.GetHash()].insert(globalNullData.asset_name);
                             }
                         } else if (globalNullData.flag == 0) {
                             if (pool.mapGlobalUnFreezingAssetTransactions.count(globalNullData.asset_name)) {
-                                return state.DoS(0, false, REJECT_INVALID, "bad-txns-global-unfreeze-already-in-mempool");
+                                return refuseAdded("bad-txns-global-unfreeze-already-in-mempool");
                             } else {
                                 pool.mapGlobalUnFreezingAssetTransactions[globalNullData.asset_name].insert(tx.GetHash());
                                 pool.mapHashGlobalUnFreezingAssetTransactions[tx.GetHash()].insert(globalNullData.asset_name);
@@ -1087,16 +1094,14 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                         if (IsAssetNameAQualifier(addressNullData.asset_name)) {
                             if (addressNullData.flag == (int) QualifierType::ADD_QUALIFIER) {
                                 if (pool.mapAddressAddedTag.count(std::make_pair(address, addressNullData.asset_name))) {
-                                    return state.DoS(0, false, REJECT_INVALID,
-                                                     "bad-txns-adding-tag-already-in-mempool");
+                                    return refuseAdded("bad-txns-adding-tag-already-in-mempool");
                                 }
                                 // Adding a qualifier to an address
                                 pool.mapAddressAddedTag[std::make_pair(address, addressNullData.asset_name)].insert(tx.GetHash());
                                 pool.mapHashToAddressAddedTag[tx.GetHash()].insert(std::make_pair(address, addressNullData.asset_name));
                             } else {
                                     if (pool.mapAddressRemoveTag.count(std::make_pair(address, addressNullData.asset_name))) {
-                                        return state.DoS(0, false, REJECT_INVALID,
-                                                         "bad-txns-remove-tag-already-in-mempool");
+                                        return refuseAdded("bad-txns-remove-tag-already-in-mempool");
                                     }
 
                                 pool.mapAddressRemoveTag[std::make_pair(address, addressNullData.asset_name)].insert(tx.GetHash());
@@ -2429,8 +2434,9 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
 
                     } else if (prevout.scriptPubKey.IsPayToPublicKey()) {
                         uint160 hashBytes(Hash160(prevout.scriptPubKey.begin()+1, prevout.scriptPubKey.end()-1));
-                        addressIndex.push_back(std::make_pair(CAddressIndexKey(1, hashBytes, pindex->nHeight, i, hash, j, false), prevout.nValue));
-                        addressUnspentIndex.push_back(std::make_pair(CAddressUnspentKey(1, hashBytes, hash, j), CAddressUnspentValue()));
+                        // undo spending activity and restore the unspent entry, as for P2PKH
+                        addressIndex.push_back(std::make_pair(CAddressIndexKey(1, hashBytes, pindex->nHeight, i, hash, j, true), prevout.nValue * -1));
+                        addressUnspentIndex.push_back(std::make_pair(CAddressUnspentKey(1, hashBytes, input.prevout.hash, input.prevout.n), CAddressUnspentValue(prevout.nValue, prevout.scriptPubKey, undo.nHeight)));
                     } else {
                         /** RVN START */
                         if (assetContext.fAssetsDeployed) {
@@ -2494,6 +2500,12 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
             error("Failed to write address unspent index");
             return DISCONNECT_FAILED;
         }
+    }
+
+    // The entries built above are null, which erases them: these coins are unspent again.
+    if (!ignoreAddressIndex && fSpentIndex && !pblocktree->UpdateSpentIndex(spentIndex)) {
+        error("Failed to update spent index");
+        return DISCONNECT_FAILED;
     }
 
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
@@ -3132,7 +3144,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
 
         if (i == 0 && fMineableCtx) {
             if (!ValidateMineableCoinbaseClaims(tx, pindex->nHeight, assetsCache, mineableLayer, state)) {
-                return state.DoS(100, error("%s: invalid mineable coinbase claims", __func__),
+                return state.DoS(100, error("%s: invalid mineable coinbase claims: %s", __func__, state.GetRejectReason()),
                                  REJECT_INVALID, "bad-mineable-coinbase");
             }
         }
@@ -3989,6 +4001,34 @@ public:
     }
 };
 
+
+/** A mineable extension's exact burn depends on the schedule's claimed periods, so a claim
+ *  in a block can invalidate an extension still in the mempool. Remove those, so that the
+ *  next block template can't fail on one. */
+static void RemoveStaleMineableExtensions()
+{
+    AssertLockHeld(cs_main);
+    if (!pmineablecache)
+        return;
+    std::vector<CTransactionRef> stale;
+    {
+        LOCK(mempool.cs);
+        for (const CTxMemPoolEntry& entry : mempool.mapTx) {
+            const CTransaction& tx = entry.GetTx();
+            bool fExtension = false;
+            for (const CTxOut& out : tx.vout)
+                fExtension = fExtension || IsScriptReissueMineableAsset(out.scriptPubKey);
+            std::string strError;
+            if (fExtension && !ContextualCheckReissueMineableTx(tx, *pmineablecache, strError)) {
+                LogPrint(BCLog::MEMPOOL, "%s: removing %s: %s\n", __func__, tx.GetHash().ToString(), strError);
+                stale.push_back(entry.GetSharedTx());
+            }
+        }
+    }
+    for (const CTransactionRef& tx : stale)
+        mempool.removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+}
+
 /**
  * Connect a new block to chainActive. pblock is either nullptr or a pointer to a CBlock
  * corresponding to pindexNew, to bypass loading it again from disk.
@@ -4105,6 +4145,7 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     disconnectpool.removeForBlock(blockConnecting.vtx);
     // Update chainActive & related variables.
     UpdateTip(pindexNew, chainparams);
+    RemoveStaleMineableExtensions();
     // Revalidate against the new tip before a miner can select old-policy
     // transactions. Staged removal also releases asset reissue reservations.
     if (pqAssetActivationHeightBefore < 0 && pqAssetActivationHeightAfter >= 0) {

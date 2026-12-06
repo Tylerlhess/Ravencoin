@@ -498,7 +498,7 @@ BOOST_FIXTURE_TEST_SUITE(asset_tx_tests, BasicTestingSetup)
         const TxAssetDeploymentContext parserContext{true, false, false, true, true, true};
         const auto check = [&program, &parserContext](const CScript& legacy) {
             CScript pqOnly;
-            BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, pqOnly));
+            BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, pqOnly, 2));
             CAssetOutputEntry before;
             CAssetOutputEntry after;
             BOOST_REQUIRE(GetAssetData(legacy, before, &parserContext));
@@ -862,7 +862,7 @@ BOOST_FIXTURE_TEST_SUITE(asset_tx_tests, BasicTestingSetup)
                                               tagged.scriptPubKey));
         CTxOut pqOnly = legacy;
         BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy.scriptPubKey, program,
-                                            pqOnly.scriptPubKey));
+                                            pqOnly.scriptPubKey, 2));
         uint256 parsed;
         BOOST_REQUIRE(GetPQAssetProgram(pqOnly.scriptPubKey, parsed));
         BOOST_CHECK(parsed == program);
@@ -908,7 +908,7 @@ BOOST_FIXTURE_TEST_SUITE(asset_tx_tests, BasicTestingSetup)
 
             CScript pqOnlyClassScript;
             BOOST_REQUIRE(BuildPQOnlyAssetScript(script, program,
-                                                 pqOnlyClassScript));
+                                                 pqOnlyClassScript, 2));
             script = pqOnlyClassScript;
             check.vout[0].scriptPubKey = script;
             uint256 hash;

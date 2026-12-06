@@ -25,9 +25,9 @@ Before every major release:
 * Update [`BLOCK_CHAIN_SIZE`](/src/qt/intro.cpp) to the current size plus some overhead.
 * Update `src/chainparams.cpp` chainTxData with statistics about the transaction count and rate.
 
-### Core 4.8.1 pre-tag qualification
+### Core 5.0.0 pre-tag qualification
 
-For the RIP-25 4.8.1 release, the tag instruction is step 5 below.
+For the RIP-25 5.0.0 release, the tag instruction is step 5 below.
 Complete this sequence before signing or publishing. Keep the evidence
 tied to one full final source SHA. Any source change creates a new
 candidate and restarts these gates.
@@ -45,11 +45,11 @@ candidate and restarts these gates.
    proceeding.
 4. Present the recorded qualification and operator readiness evidence to
    the owner. Obtain a separate, explicit owner approval to create the
-   4.8.1 tag. The rollout go/no-go decision and permission to publish are
+   5.0.0 tag. The rollout go/no-go decision and permission to publish are
    separate decisions. Native Windows and macOS GUI exercise is assigned
    to post-publication community testing; disclose that limitation in the
    release notes and do not describe the native GUIs as verified.
-5. Create the 4.8.1 tag on the exact qualified final SHA. Verify the tag
+5. Create the 5.0.0 tag on the exact qualified final SHA. Verify the tag
    resolves to that SHA before signing or publishing release material.
    Publication requires its own owner decision.
 
@@ -68,7 +68,7 @@ Generate list of authors:
 
     git log --format='%aN' "$*" | sort -ui | sed -e 's/^/- /'
 
-For releases other than 4.8.1, tag the version (or release candidate) in git:
+For releases other than 5.0.0, tag the version (or release candidate) in git:
 
     git tag -s v(new version, e.g. 0.8.0)
 

@@ -5,6 +5,7 @@ on:
     tags:
       - v*-combined.*
     branches:
+      - release_5.0.0
       - release_4.8.0
       - fix/rip25-v48-glm-remediation
       - feature/rip25-v481-upstream

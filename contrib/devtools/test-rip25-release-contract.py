@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the RIP-25 mining rollout and 4.8.1 release documentation contract."""
+"""Check the RIP-25 mining rollout and 5.0.0 release documentation contract."""
 
 from pathlib import Path
 import re
@@ -7,7 +7,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-NOTES = ROOT / "doc/release-notes/release-notes-4.8.1.md"
+NOTES = ROOT / "doc/release-notes/release-notes-5.0.0.md"
 PROCESS = ROOT / "doc/release-process.md"
 README = ROOT / "README.md"
 
@@ -37,7 +37,7 @@ class Rip25ReleaseContractTests(unittest.TestCase):
         cls.readme = README.read_text(encoding="utf-8")
 
     def test_readme_describes_asset_custody_and_release_limits(self):
-        status = section(self.readme, "4\\.8\\.1 candidate status")
+        status = section(self.readme, "5\\.0\\.0 candidate status")
         self.assertRegex(status, r"Official\s+release qualification.*pending")
         self.assertNotRegex(self.readme.lower(), r"this fork|not an official ravenproject release")
         require_paragraph(self, status, "new PQ asset custody",
@@ -131,7 +131,7 @@ class Rip25ReleaseContractTests(unittest.TestCase):
                           r"before", r"original")
 
     def test_process_puts_qualification_and_owner_approval_before_tag(self):
-        qualification = section(self.process, "Core 4\\.8\\.1 pre-tag qualification")
+        qualification = section(self.process, "Core 5\\.0\\.0 pre-tag qualification")
         steps = re.findall(r"(?ms)^\d+\. (.*?)(?=^\d+\. |\Z)", qualification)
         self.assertGreaterEqual(len(steps), 4, "Use an ordered pre-tag sequence")
 
@@ -160,9 +160,9 @@ class Rip25ReleaseContractTests(unittest.TestCase):
         self.assertLess(ci, packages)
         self.assertLess(packages, approval)
         self.assertLess(approval, tag)
-        self.assertLess(self.process.index("Core 4.8.1 pre-tag qualification"),
-                        self.process.index("For releases other than 4.8.1"),
-                        "The 4.8.1 sequence must precede generic tag instructions")
+        self.assertLess(self.process.index("Core 5.0.0 pre-tag qualification"),
+                        self.process.index("For releases other than 5.0.0"),
+                        "The 5.0.0 sequence must precede generic tag instructions")
 
 
 if __name__ == "__main__":

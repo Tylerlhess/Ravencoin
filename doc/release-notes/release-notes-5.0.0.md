@@ -1,4 +1,6 @@
-# Raven Core 4.8.1 release notes
+# Raven Core 5.0.0 release notes
+
+Earlier candidates of this work were tagged 4.8.1 (`v4.8.1-rc1`, `v4.8.1-rc2`). Their rules differ, so those builds are not compatible with this release.
 
 The release tag identifies the source commit. Published release metadata
 provides the final artifact checksums. Verify the tag commit and the checksum
@@ -221,6 +223,9 @@ accept `assetID|PQ address` or a bare P2AH address. See
 Assets at partly owned or timelocked scripts are watch-only and move through raw
 transactions. Back up the wallet file: `dumpwallet` doesn't export witness
 scripts or P2AH preimages, and the coins can't be spent without them.
+
+Mineable schedules now record their fund's holder form. Nodes that already hold
+schedules, such as testnet nodes, must restart with `-reindex`.
 
 ## Other changes
 

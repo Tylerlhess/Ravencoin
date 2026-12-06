@@ -53,6 +53,12 @@ public:
      * chain alone (no address index).
      */
     std::string strFundAddress;
+    /**
+     * Byte 1 of the schedule output: the fund's holder form (OP_1 PQ key, OP_3 PQ
+     * script, OP_4 P2AH). strFundAddress is only the 20-byte holder ID, so without
+     * this a miner could pay the fund in another form, which nobody could spend.
+     */
+    unsigned char nFundHolderForm;
 
     CMineableSchedule();
 
@@ -83,6 +89,7 @@ public:
         READWRITE(fAllowExtension);
         READWRITE(nMaxTotalQty);
         READWRITE(strFundAddress);
+        READWRITE(nFundHolderForm);
     }
 
     int GetTotalPeriods() const;

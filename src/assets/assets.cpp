@@ -2619,7 +2619,7 @@ bool CAssetsCache::AddReissueAsset(const CReissueAsset& reissue, const std::stri
     auto pair = std::make_pair(reissue.strName, address);
 
     CNewAsset asset;
-    int assetHeight;
+    int assetHeight = 0;
     uint256 assetBlockHash;
     if (!GetAssetMetaDataIfExists(reissue.strName, asset, assetHeight, assetBlockHash))
         return error("%s: Failed to get the original asset that is getting reissued. Asset Name : %s",
@@ -4156,17 +4156,27 @@ bool CAssetsCache::GetAssetMetaDataIfExists(const std::string &name, CNewAsset &
 bool CAssetsCache::GetAssetMetaDataIfExists(const std::string &name, CNewAsset &asset, int& nHeight, uint256& blockHash)
 {
     CAssetsCache* passets = GetParentCache();
-    // Check the map that contains the reissued asset data. If it is in this map, it hasn't been saved to disk yet
-    if (mapReissuedAssetData.count(name)) {
-        asset = mapReissuedAssetData.at(name);
+    // Reissued data hasn't been saved to disk yet. It changes the amount and terms, but
+    // the height and block are still those of the original issue.
+    const CNewAsset* pReissued = nullptr;
+    if (mapReissuedAssetData.count(name))
+        pReissued = &mapReissuedAssetData.at(name);
+    else if (passets->mapReissuedAssetData.count(name))
+        pReissued = &passets->mapReissuedAssetData.at(name);
+    if (pReissued) {
+        CNewAsset original;
+        nHeight = 0;
+        blockHash.SetNull();
+        GetIssuedAssetMetaData(name, original, nHeight, blockHash);
+        asset = *pReissued;
         return true;
     }
+    return GetIssuedAssetMetaData(name, asset, nHeight, blockHash);
+}
 
-    // Check the map that contains the reissued asset data. If it is in this map, it hasn't been saved to disk yet
-    if (passets->mapReissuedAssetData.count(name)) {
-        asset = passets->mapReissuedAssetData.at(name);
-        return true;
-    }
+bool CAssetsCache::GetIssuedAssetMetaData(const std::string &name, CNewAsset &asset, int& nHeight, uint256& blockHash)
+{
+    CAssetsCache* passets = GetParentCache();
 
     // Create objects that will be used to check the dirty cache
     CNewAsset tempAsset;
@@ -5112,6 +5122,7 @@ bool CreateAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, const s
 
     std::string asset_change_address = change_address;
     uint256 protectedParentProgram;
+    int nParentVersion = 2;
     const bool needsAssetChange = assetType == AssetType::SUB || assetType == AssetType::UNIQUE ||
                                   assetType == AssetType::MSGCHANNEL || assetType == AssetType::SUB_QUALIFIER ||
                                   assetType == AssetType::RESTRICTED;
@@ -5121,7 +5132,6 @@ bool CreateAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, const s
          assetType == AssetType::SUB_QUALIFIER);
     if (protectedAuthorityReturn) {
         CTxDestination parentDestination;
-        int nParentVersion = 2;
         const std::string authorityName = assetType == AssetType::SUB_QUALIFIER
             ? parentName
             : (assetType == AssetType::RESTRICTED ? parentName.substr(1) : parentName) + OWNER_TAG;
@@ -5176,7 +5186,7 @@ bool CreateAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, const s
         if (protectedAuthorityReturn) {
             CScript pqOnly;
             if (!BuildPQOnlyAssetScript(scriptTransferOwnerAsset,
-                                        protectedParentProgram, pqOnly)) {
+                                        protectedParentProgram, pqOnly, nParentVersion)) {
                 error = std::make_pair(RPC_WALLET_ERROR,
                     "Could not construct protected parent owner-token return");
                 return false;
@@ -5197,7 +5207,7 @@ bool CreateAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, const s
         if (protectedAuthorityReturn) {
             CScript pqOnly;
             if (!BuildPQOnlyAssetScript(scriptTransferQualifierAsset,
-                                        protectedParentProgram, pqOnly)) {
+                                        protectedParentProgram, pqOnly, nParentVersion)) {
                 error = std::make_pair(RPC_WALLET_ERROR,
                     "Could not construct protected parent qualifier return");
                 return false;
@@ -5245,7 +5255,7 @@ bool CreateAssetTransaction(CWallet* pwallet, CCoinControl& coinControl, const s
         if (protectedAuthorityReturn) {
             CScript pqOnly;
             if (!BuildPQOnlyAssetScript(scriptTransferOwnerAsset,
-                                        protectedParentProgram, pqOnly)) {
+                                        protectedParentProgram, pqOnly, nParentVersion)) {
                 error = std::make_pair(RPC_WALLET_ERROR,
                     "Could not construct protected restricted owner-token return");
                 return false;

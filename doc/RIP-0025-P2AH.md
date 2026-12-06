@@ -1,6 +1,6 @@
 # RIP-25: Native Pay-to-Asset-Hash (P2AH)
 
-**Status:** candidate on the `release_4.8.0` branch. Not independently reviewed
+**Status:** candidate on the `release_5.0.0` branch. Not independently reviewed
 and not qualified for release. Deployment: bit 14 (`assetauth`). The rules below
 apply only once P2AH and the PQ asset rules (bit 13) are both active.
 
