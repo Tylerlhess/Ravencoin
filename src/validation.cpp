@@ -1923,6 +1923,11 @@ int ApplyTxInUndo(Coin&& undo, CCoinsViewCache& view, const COutPoint& out, CAss
 static bool ApplyMineableTxEffects(const CTransaction& tx, int nHeight, const uint256& blockHash,
                                    CAssetsCache* assetsCache, CMineableAssetsView& mineableView, std::string& strReason)
 {
+    // Defense in depth: never change schedule state for a transaction whose
+    // mineable output was not the operation the asset checks validated.
+    if (!tx.IsCoinBase() && !CheckMineableTransactionShape(tx, strReason))
+        return false;
+
     if (tx.IsCoinBase()) {
         if (!ApplyMineableCoinbaseClaims(tx, nHeight, assetsCache, mineableView)) {
             strReason = "bad-mineable-apply";

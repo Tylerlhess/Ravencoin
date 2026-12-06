@@ -420,6 +420,13 @@ std::string GetBurnAddress(const int nType);
 
 void GetTxOutAssetTypes(const std::vector<CTxOut>& vout, int& issues, int& reissues, int& transfers, int& owners);
 
+/** Once mineable assets are active, a transaction may carry at most one
+ *  mineable data output (RVNM or RVNE), and a transaction that carries one may
+ *  not also issue, reissue or create an owner for any other asset. The asset
+ *  checks dispatch on a single operation per transaction, so a mixed
+ *  transaction would otherwise skip the checks for one of its operations. */
+bool CheckMineableTransactionShape(const CTransaction& tx, std::string& strError);
+
 //! Check is an asset name is valid, and being able to return the asset type if needed
 bool IsAssetNameValid(const std::string& name);
 bool IsAssetNameValid(const std::string& name, AssetType& assetType);

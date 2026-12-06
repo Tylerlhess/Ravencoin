@@ -5768,6 +5768,29 @@ void GetTxOutAssetTypes(const std::vector<CTxOut>& vout, int& issues, int& reiss
     }
 }
 
+bool CheckMineableTransactionShape(const CTransaction& tx, std::string& strError)
+{
+    int nMineable = 0;
+    for (const auto& out : tx.vout) {
+        if (IsScriptIssueMineableAsset(out.scriptPubKey) || IsScriptReissueMineableAsset(out.scriptPubKey))
+            nMineable++;
+    }
+    if (nMineable == 0)
+        return true;
+    if (nMineable > 1) {
+        strError = "bad-txns-mineable-multiple-data-outputs";
+        return false;
+    }
+
+    int nIssues = 0, nReissues = 0, nTransfers = 0, nOwners = 0;
+    GetTxOutAssetTypes(tx.vout, nIssues, nReissues, nTransfers, nOwners);
+    if (nIssues > 0 || nReissues > 0 || nOwners > 0) {
+        strError = "bad-txns-mineable-mixed-asset-operation";
+        return false;
+    }
+    return true;
+}
+
 bool ParseAssetScript(CScript scriptPubKey, uint160 &hashBytes, std::string &assetName, CAmount &assetAmount, const TxAssetDeploymentContext* pAssetContext) {
     int nType;
     bool fIsOwner;

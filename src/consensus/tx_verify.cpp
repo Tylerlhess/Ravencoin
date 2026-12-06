@@ -440,6 +440,15 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
     if (fContextFreeBlockCheck)
         return true;
 
+    // A mineable data output must be the transaction's only asset operation:
+    // the branches below validate one operation each, so a second one would
+    // go unchecked while the connect path still applies it.
+    if (fMineable) {
+        std::string strShapeError;
+        if (!CheckMineableTransactionShape(tx, strShapeError))
+            return state.DoS(100, false, REJECT_INVALID, strShapeError);
+    }
+
     /** RVN START */
     if (tx.IsNewAsset()) {
         /** Verify the reissue assets data */
@@ -734,6 +743,24 @@ bool Consensus::CheckTxPQAssets(const CTransaction& tx, CValidationState& state,
 }
 
 //! Check to make sure that the inputs and outputs CAmount match exactly.
+/** Mineable schedule changes are validated against the tip, not against each
+ *  other, so two pending operations on one schedule (an issue chained through
+ *  the returned owner token, or RVNEs that exceed the cap together) could each
+ *  pass alone and make the block that includes both invalid. Allow one pending
+ *  mineable operation per schedule, as reissues already do. The pending map
+ *  is mempool state only; block validation (fCheckMempool false) ignores it. */
+static bool TrackPendingMineableOperation(const std::string& strMineableAsset, const CTransaction& tx, bool fCheckMempool,
+                                          std::vector<std::pair<std::string, uint256> >& vPairReissueAssets, CValidationState& state)
+{
+    if (fCheckMempool && mapReissuedAssets.count(strMineableAsset)) {
+        if (mapReissuedAssets.at(strMineableAsset) != tx.GetHash())
+            return state.DoS(0, false, REJECT_INVALID, "bad-tx-mineable-chaining-not-allowed", false, "", tx.GetHash());
+    } else {
+        vPairReissueAssets.emplace_back(std::make_pair(strMineableAsset, tx.GetHash()));
+    }
+    return true;
+}
+
 bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, CAssetsCache* assetCache, bool fCheckMempool, std::vector<std::pair<std::string, uint256> >& vPairReissueAssets, const bool fTransferOverflowActive, const bool fRunningUnitTests, std::set<CMessage>* setMessages, int64_t nBlocktime,   std::vector<std::pair<std::string, CNullAssetTxData>>* myNullAssetData, const TxAssetDeploymentContext* pAssetContext, bool fAssetAuthDeployed, CMineableAssetsView* pMineableView)
 {
     // are the actual inputs available?
@@ -1015,12 +1042,20 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             CMineableAssetsView* mineableView = pMineableView ? pMineableView : pmineablecache;
             if (!ContextualCheckIssueMineable(assetCache, mineableView, issue, address, 0, strError))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
+            if (!TrackPendingMineableOperation(issue.strMineableAsset, tx, fCheckMempool, vPairReissueAssets, state))
+                return false;
         } else if (fMineable && tx.IsReissueMineableAsset()) {
             CMineableAssetsView* mineableView = pMineableView ? pMineableView : pmineablecache;
             if (!mineableView)
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-no-schedule-view", false, "", tx.GetHash());
             if (!ContextualCheckReissueMineableTx(tx, *mineableView, strError))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
+            CReissueMineableSchedule reissueMineable;
+            std::string reissueAddress;
+            if (!ReissueMineableFromTransaction(tx, reissueMineable, reissueAddress))
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-mineable-reissue-format", false, "", tx.GetHash());
+            if (!TrackPendingMineableOperation(reissueMineable.strMineableAsset, tx, fCheckMempool, vPairReissueAssets, state))
+                return false;
         } else if (tx.IsNewUniqueAsset()) {
             if (!ContextualCheckUniqueAssetTx(assetCache, strError, tx, pAssetContext))
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-issue-unique-contextual-" + strError, false, "", tx.GetHash());
