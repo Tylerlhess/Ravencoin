@@ -369,12 +369,12 @@ bool CScript::IsNullAssetTxDataScript() const
 
 bool CScript::IsTypedNullAssetTxDataScript() const
 {
-    // Typed form: OP_RVN_ASSET push21(type || hash). Core 4.8.x relays and
-    // mines it as an opaque TX_RESTRICTED_ASSET_DATA output, so it carries
+    // Typed forms: OP_RVN_ASSET push21(type || hash160) and, for 32-byte
+    // P2AH identities, OP_RVN_ASSET push33(type || hash256). Core 4.8.x relays
+    // and mines them as opaque TX_RESTRICTED_ASSET_DATA outputs, so they carry
     // meaning only where the caller holds an active P2AH deployment.
-    return (this->size() > 23 &&
-            (*this)[0] == OP_RVN_ASSET &&
-            (*this)[1] == 0x15);
+    return ((this->size() > 23 && (*this)[0] == OP_RVN_ASSET && (*this)[1] == 0x15) ||
+            (this->size() > 35 && (*this)[0] == OP_RVN_ASSET && (*this)[1] == 0x21));
 }
 
 bool CScript::IsNullAssetTxDataScript(bool fTypedNullAssetData) const
@@ -403,44 +403,31 @@ bool CScript::IsNullAssetVerifierTxDataScript() const
 
 bool CScript::IsPayToAssetAuthHash() const
 {
-    // Extra-fast test for pay-to-asset-hash (P2AH) CScripts:
-    // The base script is exactly 25 bytes so that asset transfer data can be
-    // appended after it the same way it is appended to P2PKH scripts (the
-    // asset parsing code expects OP_RVN_ASSET at index 25).
-    return (this->size() == 25 &&
-            (*this)[0] == OP_DUP &&
-            (*this)[1] == OP_HASH160 &&
-            (*this)[2] == 0x14 &&
-            (*this)[23] == OP_EQUAL &&
-            (*this)[24] == OP_NIP);
+    // RIP-25 pay-to-asset-hash (P2AH): native witness version 4,
+    // OP_4 <32-byte SHA256 of the canonical CAssetAuthPreimage>.
+    return (this->size() == 34 &&
+            (*this)[0] == OP_4 &&
+            (*this)[1] == 0x20);
 }
 
 bool CScript::IsAssetAuthScript() const
 {
-    // A P2AH script with or without asset transfer data appended after the
-    // 25 byte base script
-    return (this->size() >= 25 &&
-            (*this)[0] == OP_DUP &&
-            (*this)[1] == OP_HASH160 &&
-            (*this)[2] == 0x14 &&
-            (*this)[23] == OP_EQUAL &&
-            (*this)[24] == OP_NIP);
+    // Native P2AH outputs hold RVN. Assets held by a P2AH use the protected
+    // form recognized by IsP2AHHeldAssetScript().
+    return IsPayToAssetAuthHash();
 }
 
-bool CScript::IsAssetAuthAuthorizerScript() const
+bool CScript::IsP2AHHeldAssetScript() const
 {
-    // Owner outputs are a P2PKH script with the asset payload at index 25.
-    // CHECKSIG is what binds the authorization to a signature. GetOp consumes
-    // every byte after OP_RVN_ASSET as data, so an opcode appended after the
-    // payload does not replace CHECKSIG's result. A prefix that succeeds
-    // without CHECKSIG, or a payload that does not start at that marker, is
-    // not an authorization root.
+    // RIP-25 protected asset output held by a P2AH:
+    // OP_1 OP_4 <Hash160(authhash)> OP_DROP OP_DROP OP_RVN_ASSET <payload> <authhash32>.
+    // Spent with the P2AH preimage as the only scriptSig push.
     return (this->size() > 25 &&
-            (*this)[0] == OP_DUP &&
-            (*this)[1] == OP_HASH160 &&
+            (*this)[0] == OP_1 &&
+            (*this)[1] == OP_4 &&
             (*this)[2] == 0x14 &&
-            (*this)[23] == OP_EQUALVERIFY &&
-            (*this)[24] == OP_CHECKSIG &&
+            (*this)[23] == OP_DROP &&
+            (*this)[24] == OP_DROP &&
             (*this)[25] == OP_RVN_ASSET);
 }
 /** RVN END */

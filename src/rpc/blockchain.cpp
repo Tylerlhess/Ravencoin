@@ -156,7 +156,7 @@ UniValue blockToDeltasJSON(const CBlock& block, const CBlockIndex* blockindex)
                         delta.push_back(Pair("address", CRavenAddress(CScriptID(spentInfo.addressHash)).ToString()));
                     } else if (spentInfo.addressType == 3)  {
                         /** RVN START */
-                        delta.push_back(Pair("address", CRavenAddress(CAssetAuthID(spentInfo.addressHash)).ToString()));
+                        delta.push_back(Pair("address", AssetAuthIndexLabel(spentInfo.addressHash)));
                         /** RVN END */
                     } else {
                         continue;
@@ -190,12 +190,9 @@ UniValue blockToDeltasJSON(const CBlock& block, const CBlockIndex* blockindex)
             } else if (out.scriptPubKey.IsPayToPublicKeyHash()) {
                 std::vector<unsigned char> hashBytes(out.scriptPubKey.begin()+3, out.scriptPubKey.begin()+23);
                 delta.push_back(Pair("address", CRavenAddress(CKeyID(uint160(hashBytes))).ToString()));
-            } else if (out.scriptPubKey.IsAssetAuthScript()) {
-                /** RVN START - F-05: render purely from script shape; historical and
-                 * pre-activation blocks must not lose their type-3 representation
-                 * because of the current tip's deployment state. */
-                std::vector<unsigned char> hashBytes(out.scriptPubKey.begin()+3, out.scriptPubKey.begin()+23);
-                delta.push_back(Pair("address", CRavenAddress(CAssetAuthID(uint160(hashBytes))).ToString()));
+            } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
+                /** RVN START - render from the script: the full 32-byte P2AH address */
+                delta.push_back(Pair("address", EncodeDestination(CAssetAuthID(uint256(std::vector<unsigned char>(out.scriptPubKey.begin()+2, out.scriptPubKey.begin()+34))))));
                 /** RVN END */
             } else {
                 continue;

@@ -1901,18 +1901,21 @@ bool CAssetAuthPreimage::IsValid(std::string& strError) const
     return true;
 }
 
-uint160 CAssetAuthPreimage::GetHash() const
+uint256 CAssetAuthPreimage::GetHash() const
 {
+    // RIP-25: P2AH commits to the SHA256 of the canonical serialization.
     CDataStream ssPreimage(SER_NETWORK, PROTOCOL_VERSION);
     ssPreimage << *this;
-    return Hash160(ssPreimage.begin(), ssPreimage.end());
+    uint256 hash;
+    CSHA256().Write((const unsigned char*)ssPreimage.data(), ssPreimage.size()).Finalize(hash.begin());
+    return hash;
 }
 
 void CAssetAuthPreimage::ConstructTransaction(CScript& script) const
 {
     script.clear();
-    uint160 hash = GetHash();
-    script << OP_DUP << OP_HASH160 << ToByteVector(hash) << OP_EQUAL << OP_NIP;
+    const uint256 hash = GetHash();
+    script << OP_4 << ToByteVector(hash);
 }
 
 /**
@@ -2044,82 +2047,33 @@ bool AssetAuthPreimageFromScriptSig(const CScript& scriptSig, CAssetAuthPreimage
     return true;
 }
 
-bool AssetAuthHashFromScript(const CScript& scriptPubKey, uint160& hashRet)
+bool AssetAuthHashFromScript(const CScript& scriptPubKey, uint256& hashRet)
 {
-    if (!scriptPubKey.IsAssetAuthScript())
-        return false;
-
-    std::vector<unsigned char> vchHash(scriptPubKey.begin() + 3, scriptPubKey.begin() + 23);
-    hashRet = uint160(vchHash);
-    return true;
-}
-
-namespace {
-
-enum class AssetAuthWrap {
-    None,
-    Ok,
-    Bad
-};
-
-AssetAuthWrap ClassifyAssetAuthWrap(const CScript& scriptPubKey, const CScript& scriptSig, CAssetAuthPreimage& preimage)
-{
-    if (!scriptPubKey.IsPayToScriptHash() || scriptPubKey.size() != 23)
-        return AssetAuthWrap::None;
-
-    std::vector<std::vector<unsigned char>> pushes;
-    CScript::const_iterator pc = scriptSig.begin();
-    opcodetype opcode;
-    std::vector<unsigned char> vch;
-    while (pc < scriptSig.end()) {
-        if (!scriptSig.GetOp(pc, opcode, vch))
-            return AssetAuthWrap::None;
-        if (opcode == OP_1NEGATE)
-            vch = CScriptNum(-1).getvch();
-        else if (opcode >= OP_1 && opcode <= OP_16)
-            vch = CScriptNum(CScript::DecodeOP_N(opcode)).getvch();
-        else if (opcode > OP_PUSHDATA4)
-            return AssetAuthWrap::None;
-        pushes.push_back(vch);
+    // Native P2AH: OP_4 <32>
+    if (scriptPubKey.IsPayToAssetAuthHash()) {
+        std::copy(scriptPubKey.begin() + 2, scriptPubKey.begin() + 34, hashRet.begin());
+        return true;
     }
-    // BIP16 executes the last push. Extra pushes under it still leave the
-    // P2AH template hashing the item directly beneath the redeem script, so
-    // a dummy push must not hide the wrap.
-    if (pushes.size() < 2)
-        return AssetAuthWrap::None;
-
-    CScript redeem(pushes.back().begin(), pushes.back().end());
-    if (!redeem.IsAssetAuthScript())
-        return AssetAuthWrap::None;
-
-    uint160 redeemHash = Hash160(redeem.begin(), redeem.end());
-    uint160 committed(std::vector<unsigned char>(scriptPubKey.begin() + 2, scriptPubKey.begin() + 22));
-    if (redeemHash != committed)
-        return AssetAuthWrap::None;
-
-    std::string strDecodeError;
-    if (!AssetAuthPreimageStrictFromRaw(pushes[pushes.size() - 2], preimage, strDecodeError))
-        return AssetAuthWrap::Bad;
-    return AssetAuthWrap::Ok;
-}
-
-} // namespace
-
-bool ScriptSigWrapsAssetAuth(const CScript& scriptPubKey, const CScript& scriptSig)
-{
-    CAssetAuthPreimage preimage;
-    return ClassifyAssetAuthWrap(scriptPubKey, scriptSig, preimage) != AssetAuthWrap::None;
+    // P2AH-held asset: the full 32-byte commitment is the trailing program slot
+    if (scriptPubKey.IsP2AHHeldAssetScript() && scriptPubKey.size() >= 26 + 32) {
+        std::copy(scriptPubKey.end() - 32, scriptPubKey.end(), hashRet.begin());
+        return true;
+    }
+    return false;
 }
 
 bool IsAssetAuthAuthorizerCoin(const Coin& coin)
 {
-    if (coin.IsSpent() || !coin.out.scriptPubKey.IsAssetAuthAuthorizerScript())
+    // In a transaction that spends P2AH, ML-DSA signatures inside a v3 PQ
+    // script must commit to the whole transaction (SIGHASH_ALL), so an owner
+    // token's authorization cannot be lifted into a different transaction.
+    // v2 signatures are always SIGHASH_ALL.
+    if (coin.IsSpent())
         return false;
-    std::string strName;
-    CAmount nAmount = 0;
-    if (!GetAssetInfoFromScript(coin.out.scriptPubKey, strName, nAmount))
-        return false;
-    return IsAssetNameAnOwner(strName);
+    int witnessVersion = -1;
+    std::vector<unsigned char> witnessProgram;
+    return coin.out.scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 3 && witnessProgram.size() == 32;
 }
 
 bool AssetAuthSpendNeedsOwnerRules(const CTransaction& tx, const CCoinsViewCache& inputs, bool fAssetAuthDeployed)
@@ -2128,9 +2082,9 @@ bool AssetAuthSpendNeedsOwnerRules(const CTransaction& tx, const CCoinsViewCache
         return false;
     for (size_t i = 0; i < tx.vin.size(); i++) {
         const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
-        if (coin.IsSpent() || AssetAuthCoinPredatesActivation(coin))
+        if (coin.IsSpent())
             continue;
-        if (coin.out.scriptPubKey.IsAssetAuthScript() || ScriptSigWrapsAssetAuth(coin.out.scriptPubKey, tx.vin[i].scriptSig))
+        if (coin.out.scriptPubKey.IsPayToAssetAuthHash() || coin.out.scriptPubKey.IsP2AHHeldAssetScript())
             return true;
     }
     return false;
@@ -2142,15 +2096,20 @@ bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& input
     strError = "";
 
     // Pass 1: classify the inputs.
-    // - P2AH inputs: parse and verify the revealed preimage, add to the pending list
-    // - Non-P2AH inputs that hold owner assets: these are authorization roots. They are
-    //   protected by their own scripts (signatures), and the asset input/output balance
-    //   rules guarantee that any owner asset present in the inputs also appears in the
-    //   outputs (it "moves" through the transaction)
+    // - P2AH inputs reveal a preimage: native witness-v4 coins carry it as the
+    //   only witness item; P2AH-held asset coins carry it as the only scriptSig
+    //   push. It must be canonical and hash (SHA256) to the committed value.
+    // - Authorization roots are owner tokens held in protected PQ form at a PQ
+    //   key (OP_1 OP_1) or a PQ script (OP_1 OP_3), created under the active
+    //   rules. CheckTxPQAssets makes each of them move only with its matching
+    //   witness-v2 or v3 anchor, so the authorization is post-quantum.
+    //   Classical (ECDSA) owner tokens are not roots.
+    // - Owner tokens held by a P2AH become authorizers only once that P2AH
+    //   input is itself authorized (chaining).
     struct PendingInput {
         size_t nIndex;
         CAssetAuthPreimage preimage;
-        std::string strOwnerAssetHeld; // owner asset held at this P2AH output, if any
+        std::string strOwnerAssetHeld; // owner asset held at this P2AH input, if any
         bool fAuthorized;
     };
 
@@ -2165,7 +2124,6 @@ bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& input
             return false;
         }
 
-        // Get the owner asset held at this input, if any
         std::string strAssetHeld = "";
         if (coin.IsAsset()) {
             std::string strName;
@@ -2176,21 +2134,29 @@ bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& input
             }
         }
 
-        // A P2AH output created before activation stays a hashlock. That does
-        // not apply to ordinary owner-token inputs, which remain authorization
-        // roots. Heights this chain cannot place are not grandfathered.
-        const bool fPredates = AssetAuthCoinPredatesActivation(coin);
+        const CScript& script = coin.out.scriptPubKey;
+        const bool fNativeP2AH = script.IsPayToAssetAuthHash();
+        const bool fHeldByP2AH = script.IsP2AHHeldAssetScript();
 
-        if (!fPredates && coin.out.scriptPubKey.IsAssetAuthScript()) {
+        if (fNativeP2AH || fHeldByP2AH) {
             PendingInput pending;
             pending.nIndex = i;
             pending.fAuthorized = false;
             pending.strOwnerAssetHeld = strAssetHeld;
 
-            // The scriptSig must reveal a preimage that is valid and hashes to the committed value
-            if (!AssetAuthPreimageFromScriptSig(tx.vin[i].scriptSig, pending.preimage)) {
-                strError = "bad-txns-assetauth-bad-preimage";
-                return false;
+            std::string strDecodeError;
+            if (fNativeP2AH) {
+                if (tx.vin[i].scriptWitness.stack.size() != 1 || !tx.vin[i].scriptSig.empty() ||
+                    !AssetAuthPreimageStrictFromRaw(tx.vin[i].scriptWitness.stack[0], pending.preimage, strDecodeError)) {
+                    strError = "bad-txns-assetauth-bad-preimage";
+                    return false;
+                }
+            } else {
+                if (!tx.vin[i].scriptWitness.IsNull() ||
+                    !AssetAuthPreimageFromScriptSig(tx.vin[i].scriptSig, pending.preimage)) {
+                    strError = "bad-txns-assetauth-bad-preimage";
+                    return false;
+                }
             }
 
             std::string strPreimageError;
@@ -2199,64 +2165,26 @@ bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& input
                 return false;
             }
 
-            uint160 hashCommitted;
-            if (!AssetAuthHashFromScript(coin.out.scriptPubKey, hashCommitted)) {
+            uint256 hashCommitted;
+            if (!AssetAuthHashFromScript(script, hashCommitted)) {
                 strError = "bad-txns-assetauth-bad-script";
                 return false;
             }
-
             if (pending.preimage.GetHash() != hashCommitted) {
                 strError = "bad-txns-assetauth-hash-mismatch";
                 return false;
             }
 
             vPending.push_back(pending);
-        } else {
-            CAssetAuthPreimage wrapped;
-            const AssetAuthWrap wrap = ClassifyAssetAuthWrap(coin.out.scriptPubKey, tx.vin[i].scriptSig, wrapped);
-            if (!fPredates && wrap == AssetAuthWrap::Bad) {
-                strError = "bad-txns-assetauth-bad-preimage";
-                return false;
-            }
-            if (!fPredates && wrap == AssetAuthWrap::Ok) {
-                CScript::const_iterator pc = tx.vin[i].scriptSig.begin();
-                opcodetype opcode;
-                std::vector<unsigned char> item;
-                std::vector<unsigned char> redeemBytes;
-                while (pc < tx.vin[i].scriptSig.end()) {
-                    if (!tx.vin[i].scriptSig.GetOp(pc, opcode, item)) {
-                        strError = "bad-txns-assetauth-bad-script";
-                        return false;
-                    }
-                    redeemBytes = item;
-                }
-                CScript redeem(redeemBytes.begin(), redeemBytes.end());
-                uint160 hashCommitted;
-                if (!AssetAuthHashFromScript(redeem, hashCommitted) || wrapped.GetHash() != hashCommitted) {
-                    strError = "bad-txns-assetauth-hash-mismatch";
-                    return false;
-                }
-                if (!wrapped.IsValid(strError)) {
-                    strError = "bad-txns-assetauth-bad-preimage";
-                    return false;
-                }
-                PendingInput pending;
-                pending.nIndex = i;
-                pending.fAuthorized = false;
-                pending.strOwnerAssetHeld = strAssetHeld;
-                pending.preimage = wrapped;
-                vPending.push_back(pending);
-            } else if (!strAssetHeld.empty()) {
-                const CScript& script = coin.out.scriptPubKey;
-                uint256 program;
-                // CheckTxPQAssets requires the matching native witness-v2 input
-                // for this coin. That input commits to the whole transaction.
-                const bool pqProtected = pqAssetActivationHeight >= 0 &&
-                    coin.nHeight >= static_cast<uint32_t>(pqAssetActivationHeight) &&
-                    !script.empty() && script[0] == OP_1 && GetPQAssetProgram(script, program);
-                if (script.IsAssetAuthAuthorizerScript() || pqProtected)
-                    setValidAuthorizers.insert(strAssetHeld);
-            }
+        } else if (!strAssetHeld.empty()) {
+            uint256 program;
+            int nVersion = 0;
+            const bool fPQRoot = pqAssetActivationHeight >= 0 &&
+                coin.nHeight >= static_cast<uint32_t>(pqAssetActivationHeight) &&
+                GetPQAssetProgramVersion(script, program, nVersion) &&
+                (nVersion == 2 || nVersion == 3);
+            if (fPQRoot)
+                setValidAuthorizers.insert(strAssetHeld);
         }
     }
 
@@ -2264,15 +2192,9 @@ bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& input
         return true;
     }
 
-    // Pass 2: iteratively authorize P2AH inputs. An owner asset held at a P2AH output
-    // only becomes a valid authorizer once that P2AH input is itself authorized. This
-    // implements chaining (key -> moves A! -> authorizes moving B! -> authorizes spending
-    // P2AH(B!) outputs) and rejects authorization cycles, because a cycle has no
-    // key-protected root and can never make progress
-    // F-04: worklist fixpoint with a name->pending reverse index. Each newly
-    // authorized owner name touches exactly the pendings that name it, so the
-    // total cost is O(total names + pending inputs + edges) instead of the
-    // previous O(N^2) full rescans.
+    // Pass 2: worklist fixpoint. An owner asset held by a P2AH only becomes a
+    // valid authorizer once that P2AH input is itself authorized. Cycles have
+    // no post-quantum root and never make progress.
     std::unordered_map<std::string, std::vector<size_t>> byName;
     byName.reserve(vPending.size() * 2);
     std::vector<uint8_t> vFound(vPending.size(), 0);
@@ -2295,7 +2217,6 @@ bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& input
             continue;
         vPending[i].fAuthorized = true;
         nAuthorized++;
-        // The owner asset held at this P2AH output can now authorize others
         if (!vPending[i].strOwnerAssetHeld.empty() && setValidAuthorizers.insert(vPending[i].strOwnerAssetHeld).second) {
             const auto it = byName.find(vPending[i].strOwnerAssetHeld);
             if (it != byName.end()) {
@@ -4337,6 +4258,18 @@ bool GetAssetData(const CScript& script, CAssetOutputEntry& data, const TxAssetD
 
 bool GetPQAssetProgram(const CScript& script, uint256& program)
 {
+    int nVersion = 0;
+    return GetPQAssetProgramVersion(script, program, nVersion);
+}
+
+bool GetPQAssetProgramVersion(const CScript& script, uint256& program, int& nVersion)
+{
+    // Protected asset forms (RIP-25):
+    //   OP_1 OP_1 <h160> DROP DROP ... <P>  held at a PQ key (witness v2), version 2
+    //   OP_1 OP_3 <h160> DROP DROP ... <S>  held at a PQ script (witness v3), version 3
+    //   OP_1 OP_4 <h160> DROP DROP ... <A>  held by a P2AH (witness v4), version 4
+    // The classical P2PKH prefix with the trailing tag is version 0.
+    nVersion = 0;
     if (script.size() < 26 + 1 + 4 + 32 || script[25] != OP_RVN_ASSET)
         return false;
 
@@ -4344,10 +4277,12 @@ bool GetPQAssetProgram(const CScript& script, uint256& program)
         script[0] == OP_DUP && script[1] == OP_HASH160 && script[2] == 20 &&
         script[23] == OP_EQUALVERIFY && script[24] == OP_CHECKSIG;
     const bool pqOnlyPrefix =
-        script[0] == OP_1 && script[1] == OP_1 && script[2] == 20 &&
-        script[23] == OP_DROP && script[24] == OP_DROP;
+        script[0] == OP_1 && (script[1] == OP_1 || script[1] == OP_3 || script[1] == OP_4) &&
+        script[2] == 20 && script[23] == OP_DROP && script[24] == OP_DROP;
     if (!classicalPrefix && !pqOnlyPrefix)
         return false;
+    if (pqOnlyPrefix)
+        nVersion = script[1] == OP_1 ? 2 : (script[1] == OP_3 ? 3 : 4);
 
     size_t payloadStart = 27;
     size_t payloadSize = script[26];
@@ -4544,21 +4479,30 @@ bool BuildPQAssetTaggedScript(const CScript& legacyScript, const uint256& progra
     return true;
 }
 
-bool BuildPQOnlyAssetScript(const CScript& legacyScript, const uint256& program, CScript& pqOnlyScript)
+bool BuildPQOnlyAssetScript(const CScript& legacyScript, const uint256& program, CScript& pqOnlyScript, int nVersion)
 {
+    // nVersion selects the holder: 2 = PQ key (OP_1 OP_1), 3 = PQ script
+    // (OP_1 OP_3), 4 = P2AH (OP_1 OP_4). The program is the witness program
+    // of that holder: SHA256 of the ML-DSA key, of the witness script, or of
+    // the P2AH preimage.
+    if (nVersion != 2 && nVersion != 3 && nVersion != 4)
+        return false;
     CScript tagged;
     if (!BuildPQAssetTaggedScript(legacyScript, program, tagged))
         return false;
 
     const uint160 addressHash = Hash160(program.begin(), program.end());
-    CScript candidate = CScript() << OP_1 << OP_1
+    const opcodetype holder = nVersion == 2 ? OP_1 : (nVersion == 3 ? OP_3 : OP_4);
+    CScript candidate = CScript() << OP_1 << holder
         << ToByteVector(addressHash) << OP_DROP << OP_DROP;
     if (candidate.size() != 25)
         return false;
     candidate.insert(candidate.end(), tagged.begin() + 25, tagged.end());
 
     uint256 parsedProgram;
-    if (!GetPQAssetProgram(candidate, parsedProgram) || parsedProgram != program)
+    int nParsedVersion = 0;
+    if (!GetPQAssetProgramVersion(candidate, parsedProgram, nParsedVersion) ||
+        parsedProgram != program || nParsedVersion != nVersion)
         return false;
     pqOnlyScript = std::move(candidate);
     return true;
@@ -6077,20 +6021,12 @@ bool CAssetsCache::CheckForAddressQualifier(const std::string &qualifier_name, c
 }
 
 
-static std::string LegacyAddressForAssetAuth(const CTxDestination& destination)
-{
-    const CAssetAuthID* assetAuth = boost::get<CAssetAuthID>(&destination);
-    return assetAuth ? EncodeDestination(CKeyID(*assetAuth)) : std::string();
-}
-
 bool CAssetsCache::CheckForAssetSpendRestriction(const std::string& name, const CTxDestination& destination,
                                                  bool assetAuthActive)
 {
-    const std::string legacy = LegacyAddressForAssetAuth(destination);
-    if (!legacy.empty() && CheckForAddressRestriction(name, legacy, true))
-        return true;
-    return (assetAuthActive || legacy.empty()) &&
-        CheckForAddressRestriction(name, EncodeDestination(destination), true);
+    // RIP-25 P2AH identities are 32 bytes (witness v4) and have no 20-byte
+    // legacy twin, so restrictions are checked on the exact destination.
+    return CheckForAddressRestriction(name, EncodeDestination(destination), true);
 }
 
 bool CAssetsCache::CheckForAddressRestriction(const std::string &restricted_name, const std::string& address, bool fSkipTempCache)
@@ -6553,16 +6489,13 @@ bool ContextualCheckVerifierString(CAssetsCache* cache, const std::string& verif
     // Create an object that stores if an address contains a qualifier
     LibBoolEE::Vals vals;
 
-    // A P2AH-prefixed asset used the legacy address before bit 14.
-    // Once active, tags against either spelling apply to the P2AH destination.
-    const std::string legacy = LegacyAddressForAssetAuth(DecodeDestination(check_address));
+    // RIP-25 P2AH identities are 32 bytes and have no legacy spelling, so
+    // qualifiers are checked on the exact address.
     for (auto qualifier : setFoundQualifiers) {
         std::string search = QUALIFIER_CHAR + qualifier;
 
         // Check to see if the address contains the qualifier
-        const bool has_qualifier =
-            (!legacy.empty() && cache->CheckForAddressQualifier(search, legacy, true)) ||
-            ((assetAuthActive || legacy.empty()) && cache->CheckForAddressQualifier(search, check_address, true));
+        const bool has_qualifier = cache->CheckForAddressQualifier(search, check_address, true);
 
         // Add the true or false value into the vals
         vals.insert(std::make_pair(qualifier, has_qualifier));

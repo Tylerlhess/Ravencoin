@@ -263,11 +263,11 @@ void ScriptPubKeyToUniv(const CScript& scriptPubKey,
         out.pushKV("asset_data", assetInfo);
     }
 
-    // Pay-to-asset-hash (P2AH): show the committed preimage hash for both bare P2AH outputs
-    // and P2AH outputs that carry asset data
-    if (scriptPubKey.IsAssetAuthScript()) {
+    // Pay-to-asset-hash (P2AH): show the 32-byte commitment for native
+    // witness-v4 P2AH outputs and for assets held by a P2AH
+    if (scriptPubKey.IsPayToAssetAuthHash() || scriptPubKey.IsP2AHHeldAssetScript()) {
         UniValue authInfo(UniValue::VOBJ);
-        uint160 hash;
+        uint256 hash;
         if (AssetAuthHashFromScript(scriptPubKey, hash)) {
             authInfo.pushKV("hash", hash.GetHex());
             authInfo.pushKV("address", EncodeDestination(CAssetAuthID(hash)));

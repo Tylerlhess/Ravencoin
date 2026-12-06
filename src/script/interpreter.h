@@ -123,6 +123,11 @@ enum
     // Applied only to the key-protected owner inputs that authorize a
     // post-activation pay-to-asset-hash spend.
             SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL = (1U << 18),
+
+            // RIP-25 pay-to-asset-hash (P2AH) as native witness version 4:
+            // OP_4 <SHA256(preimage)>, witness [preimage]. Owner movement is
+            // checked by the asset consensus rules (CheckTxAssetAuthInputs).
+            SCRIPT_VERIFY_ASSETAUTH_V4 = (1U << 19),
 };
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError *serror);

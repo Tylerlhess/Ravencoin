@@ -8,6 +8,7 @@
 #include <assets/assets.h>
 #include <validation.h>
 #include "script/standard.h"
+#include "hash.h"
 
 #include "pubkey.h"
 #include "script/script.h"
@@ -77,12 +78,12 @@ bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, std::vector<std::v
         return true;
     }
     /** RVN START */
-    // Pay-to-asset-hash (P2AH): the bare 25 byte base script. P2AH scripts that carry
-    // appended asset transfer data are classified as asset scripts below so that all
-    // existing asset accounting works unchanged
+    // Pay-to-asset-hash (P2AH): native witness v4, OP_4 <32-byte SHA256(preimage)>.
+    // Assets held by a P2AH use the protected OP_1 OP_4 asset form and are
+    // classified as asset scripts below.
     if (scriptPubKey.IsPayToAssetAuthHash()) {
         typeRet = TX_ASSET_AUTH;
-        std::vector<unsigned char> hashBytes(scriptPubKey.begin()+3, scriptPubKey.begin()+23);
+        std::vector<unsigned char> hashBytes(scriptPubKey.begin()+2, scriptPubKey.begin()+34);
         vSolutionsRet.push_back(hashBytes);
         return true;
     }
@@ -267,14 +268,13 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
         return true;
     /** RVN START */
     } else if (whichType == TX_ASSET_AUTH) {
-        addressRet = CAssetAuthID(uint160(vSolutions[0]));
+        addressRet = CAssetAuthID(uint256(vSolutions[0]));
         return true;
     } else if (whichType == TX_NEW_ASSET || whichType == TX_REISSUE_ASSET || whichType == TX_TRANSFER_ASSET
                || whichType == TX_ISSUE_MINEABLE || whichType == TX_REISSUE_MINEABLE) {
-        if (scriptPubKey.IsAssetAuthScript())
-            addressRet = CAssetAuthID(uint160(vSolutions[0]));
-        else
-            addressRet = CKeyID(uint160(vSolutions[0]));
+        // Classical and protected (OP_1 OP_1 / OP_1 OP_3 / OP_1 OP_4) asset
+        // outputs are all recorded under the 20-byte holder ID in bytes 3..23.
+        addressRet = CKeyID(uint160(vSolutions[0]));
         return true;
     } else if (whichType == TX_RESTRICTED_ASSET_DATA) {
         return NullAssetDataDestinationFromScript(scriptPubKey, addressRet);
@@ -368,7 +368,7 @@ public:
 
     bool operator()(const CAssetAuthID &assetAuthID) const {
         script->clear();
-        *script << OP_DUP << OP_HASH160 << ToByteVector(assetAuthID) << OP_EQUAL << OP_NIP;
+        *script << OP_4 << ToByteVector(assetAuthID);
         return true;
     }
 
@@ -427,6 +427,18 @@ namespace
     };
 } // namespace
 
+uint160 AssetAuthIndexHash(const CScript& p2ahScript)
+{
+    if (!p2ahScript.IsPayToAssetAuthHash())
+        return uint160();
+    return Hash160(p2ahScript.begin() + 2, p2ahScript.begin() + 34);
+}
+
+std::string AssetAuthIndexLabel(const uint160& indexHash)
+{
+    return "p2ah-index:" + indexHash.GetHex();
+}
+
 bool NullAssetDataScriptUsesTypedDestination(const CScript& scriptPubKey)
 {
     return scriptPubKey.IsTypedNullAssetTxDataScript();
@@ -441,6 +453,8 @@ size_t NullAssetTxDataPayloadOffset(const CScript& scriptPubKey)
         return NULL_ASSET_DATA_PAYLOAD_OFFSET_LEGACY;
     if (scriptPubKey[1] == 0x15)
         return NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED;
+    if (scriptPubKey[1] == 0x21)
+        return NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED32;
     return 0;
 }
 
@@ -457,6 +471,14 @@ bool NullAssetDataDestinationFromScript(const CScript& scriptPubKey, CTxDestinat
         return true;
     }
 
+    // Typed push33: a 32-byte P2AH identity
+    if (scriptPubKey[1] == 0x21) {
+        if (scriptPubKey.size() < 35 || static_cast<NullAssetDataDestType>(scriptPubKey[2]) != NullAssetDataDestType::P2AH)
+            return false;
+        dest = CAssetAuthID(uint256(std::vector<unsigned char>(scriptPubKey.begin() + 3, scriptPubKey.begin() + 35)));
+        return true;
+    }
+
     if (scriptPubKey[1] != 0x15 || scriptPubKey.size() < 23)
         return false;
 
@@ -470,8 +492,8 @@ bool NullAssetDataDestinationFromScript(const CScript& scriptPubKey, CTxDestinat
             dest = CScriptID(hash);
             return true;
         case NullAssetDataDestType::P2AH:
-            dest = CAssetAuthID(hash);
-            return true;
+            // P2AH identities are 32 bytes and use the push33 form
+            return false;
         default:
             return false;
     }

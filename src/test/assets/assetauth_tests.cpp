@@ -1,6 +1,11 @@
-// Copyright (c) 2021 The Raven Core developers
+// Copyright (c) 2021-2026 The Raven Core developers
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+// RIP-25 pay-to-asset-hash (P2AH): native witness v4 OP_4 <SHA256(preimage)>,
+// assets held by a P2AH in the protected OP_1 OP_4 form (preimage in the
+// scriptSig), and authorization rooted only in protected owner tokens held at
+// a PQ key (OP_1 OP_1) or a PQ script (OP_1 OP_3).
 
 #include <assets/assets.h>
 
@@ -11,6 +16,7 @@
 #include <amount.h>
 #include <base58.h>
 #include <chainparams.h>
+#include <crypto/sha256.h>
 #include <script/standard.h>
 #include <consensus/validation.h>
 #include <consensus/tx_verify.h>
@@ -25,14 +31,48 @@
 
 BOOST_FIXTURE_TEST_SUITE(assetauth_tests, BasicTestingSetup)
 
-    // Helper: build a preimage for the given names (sorted automatically)
+    static constexpr int ACTIVATION = 10;
+
     static CAssetAuthPreimage MakePreimage(uint8_t nRequired, std::vector<std::string> vNames)
     {
         std::sort(vNames.begin(), vNames.end());
         return CAssetAuthPreimage(nRequired, vNames);
     }
 
-    // Helper: build a P2AH base scriptPubKey for a preimage
+    static std::vector<unsigned char> RawPreimage(const CAssetAuthPreimage& preimage)
+    {
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << preimage;
+        return std::vector<unsigned char>(ss.begin(), ss.end());
+    }
+
+    // Hand-built serialized preimage bytes (for framing tests)
+    static std::vector<unsigned char> RawPreimageBytes(uint8_t nRequired, const std::vector<std::string>& vNames)
+    {
+        auto pushSize = [](std::vector<unsigned char>& out, uint64_t n) {
+            if (n < 253) {
+                out.push_back((unsigned char)n);
+            } else if (n <= 0xffffU) {
+                out.push_back(253);
+                out.push_back((unsigned char)(n & 0xff));
+                out.push_back((unsigned char)((n >> 8) & 0xff));
+            } else {
+                out.push_back(254);
+                for (int k = 0; k < 4; k++)
+                    out.push_back((unsigned char)((n >> (8 * k)) & 0xff));
+            }
+        };
+        std::vector<unsigned char> out;
+        out.push_back(nRequired);
+        pushSize(out, vNames.size());
+        for (const std::string& name : vNames) {
+            pushSize(out, name.size());
+            out.insert(out.end(), name.begin(), name.end());
+        }
+        return out;
+    }
+
+    // Native witness-v4 P2AH scriptPubKey
     static CScript MakeP2AHScript(const CAssetAuthPreimage& preimage)
     {
         CScript script;
@@ -40,31 +80,60 @@ BOOST_FIXTURE_TEST_SUITE(assetauth_tests, BasicTestingSetup)
         return script;
     }
 
-    // Helper: build the scriptSig (single push of the serialized preimage)
+    // Single push of the serialized preimage (P2AH-held asset inputs)
     static CScript MakeP2AHScriptSig(const CAssetAuthPreimage& preimage)
     {
-        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-        ss << preimage;
-        std::vector<unsigned char> vchPreimage(ss.begin(), ss.end());
-        return CScript() << vchPreimage;
+        return CScript() << RawPreimage(preimage);
     }
 
-    // Helper: a P2PKH script to use as a generic key-protected destination
     static CScript MakeKeyScript()
     {
         return GetScriptForDestination(DecodeDestination(GetParams().GlobalBurnAddress()));
     }
 
-    // Helper: add a coin to the view, returning its outpoint
-    static COutPoint AddCoin(CCoinsViewCache& coins, const CScript& scriptPubKey, CAmount nValue, uint32_t n)
+    static uint256 Program(uint32_t n)
     {
-        CTxOut txOut;
-        txOut.nValue = nValue;
-        txOut.scriptPubKey = scriptPubKey;
-        uint256 hash = uint256S(strprintf("%064x", 0xdeadbeef00 + n));
-        COutPoint outpoint(hash, n);
-        coins.AddCoin(outpoint, Coin(txOut, 10, 0), true);
+        return uint256S(strprintf("%064x", 0xabcd0000 + n));
+    }
+
+    static COutPoint AddCoin(CCoinsViewCache& coins, const CScript& scriptPubKey, CAmount nValue, uint32_t n,
+                             int nHeight = ACTIVATION + 10)
+    {
+        CTxOut txOut(nValue, scriptPubKey);
+        COutPoint outpoint(uint256S(strprintf("%064x", 0xdeadbeef00 + n)), n);
+        coins.AddCoin(outpoint, Coin(txOut, nHeight, 0), true);
         return outpoint;
+    }
+
+    // Protected asset output: version 2 (PQ key), 3 (PQ script) or 4 (P2AH)
+    static CScript MakeProtected(const std::string& name, CAmount amount, const uint256& program, int nVersion)
+    {
+        CScript legacy = MakeKeyScript();
+        CAssetTransfer(name, amount).ConstructTransaction(legacy);
+        CScript out;
+        BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, out, nVersion));
+        return out;
+    }
+
+    static CScript MakeHeld(const CAssetAuthPreimage& preimage, const std::string& name, CAmount amount)
+    {
+        return MakeProtected(name, amount, preimage.GetHash(), 4);
+    }
+
+    static void AddNativeP2AHInput(CCoinsViewCache& coins, CMutableTransaction& tx, const CAssetAuthPreimage& preimage, uint32_t n)
+    {
+        tx.vin.emplace_back(AddCoin(coins, MakeP2AHScript(preimage), 50 * COIN, n));
+        tx.vin.back().scriptWitness.stack = {RawPreimage(preimage)};
+    }
+
+    // A protected owner token plus its matching anchor (witness v2 key or v3 script)
+    static void AddPQRoot(CCoinsViewCache& coins, CMutableTransaction& tx, const std::string& owner,
+                          const uint256& program, int nVersion, uint32_t n)
+    {
+        tx.vin.emplace_back(AddCoin(coins, MakeProtected(owner, OWNER_ASSET_AMOUNT, program, nVersion), 0, n));
+        const CScript anchor = nVersion == 2 ? GetScriptForWitnessV2PQ(program)
+                                             : (CScript() << OP_3 << ToByteVector(program));
+        tx.vin.emplace_back(AddCoin(coins, anchor, COIN, n + 500000));
     }
 
     BOOST_AUTO_TEST_CASE(preimage_validation_test)
@@ -138,71 +207,6 @@ BOOST_FIXTURE_TEST_SUITE(assetauth_tests, BasicTestingSetup)
         BOOST_CHECK(p1.GetHash() != p4.GetHash());
     }
 
-    BOOST_AUTO_TEST_CASE(script_recognition_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH Script Recognition Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-        CScript script = MakeP2AHScript(preimage);
-
-        // The base script is exactly 25 bytes
-        BOOST_CHECK_EQUAL(script.size(), 25);
-
-        // Recognized as P2AH, not as P2PKH or P2SH
-        BOOST_CHECK(script.IsPayToAssetAuthHash());
-        BOOST_CHECK(script.IsAssetAuthScript());
-        BOOST_CHECK(!script.IsPayToPublicKeyHash());
-        BOOST_CHECK(!script.IsPayToScriptHash());
-
-        // Solver classifies it as TX_ASSET_AUTH and extracts the hash
-        txnouttype whichType;
-        std::vector<std::vector<unsigned char> > vSolutions;
-        BOOST_CHECK(Solver(script, whichType, vSolutions));
-        BOOST_CHECK_EQUAL(whichType, TX_ASSET_AUTH);
-        BOOST_CHECK(uint160(vSolutions[0]) == preimage.GetHash());
-
-        // ExtractDestination returns a CAssetAuthID
-        CTxDestination dest;
-        BOOST_CHECK(ExtractDestination(script, dest));
-        const CAssetAuthID* id = boost::get<CAssetAuthID>(&dest);
-        BOOST_CHECK(id != nullptr);
-        BOOST_CHECK(*id == CAssetAuthID(preimage.GetHash()));
-
-        // GetScriptForDestination round-trips
-        CScript script2 = GetScriptForDestination(dest);
-        BOOST_CHECK(script == script2);
-
-        // Address encode/decode round-trips
-        std::string address = EncodeDestination(dest);
-        CTxDestination decoded = DecodeDestination(address);
-        BOOST_CHECK(IsValidDestination(decoded));
-        const CAssetAuthID* decodedId = boost::get<CAssetAuthID>(&decoded);
-        BOOST_CHECK(decodedId != nullptr && *decodedId == *id);
-
-        // AssetAuthHashFromScript extracts the committed hash
-        uint160 hash;
-        BOOST_CHECK(AssetAuthHashFromScript(script, hash));
-        BOOST_CHECK(hash == preimage.GetHash());
-
-        // P2AH script with asset transfer data appended is still an asset auth script
-        // and is also recognized as an asset script (so asset accounting works)
-        CScript assetScript = MakeP2AHScript(preimage);
-        CAssetTransfer transfer("SOMEASSET", 100 * COIN);
-        transfer.ConstructTransaction(assetScript);
-        BOOST_CHECK(assetScript.IsAssetAuthScript());
-        BOOST_CHECK(!assetScript.IsPayToAssetAuthHash()); // not the bare form
-        BOOST_CHECK(assetScript.IsAssetScript());
-        BOOST_CHECK(assetScript.IsTransferAsset());
-
-        // ExtractDestination on the asset-carrying P2AH script returns the P2AH address
-        CTxDestination assetDest;
-        BOOST_CHECK(ExtractDestination(assetScript, assetDest));
-        const CAssetAuthID* assetId = boost::get<CAssetAuthID>(&assetDest);
-        BOOST_CHECK(assetId != nullptr && *assetId == *id);
-    }
-
     BOOST_AUTO_TEST_CASE(scriptsig_parsing_test)
     {
         BOOST_TEST_MESSAGE("Running P2AH ScriptSig Parsing Test");
@@ -228,401 +232,6 @@ BOOST_FIXTURE_TEST_SUITE(assetauth_tests, BasicTestingSetup)
         // scriptSig with garbage data fails
         CScript garbage = CScript() << std::vector<unsigned char>{0xde, 0xad, 0xbe, 0xef};
         BOOST_CHECK(!AssetAuthPreimageFromScriptSig(garbage, dummy));
-    }
-
-    BOOST_AUTO_TEST_CASE(authorization_valid_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH Authorization Valid Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-
-        // Coin 1: a P2AH output holding RVN
-        COutPoint p2ahOutpoint = AddCoin(coins, MakeP2AHScript(preimage), 50 * COIN, 1);
-
-        // Coin 2: the ALPHA! owner token at a key-protected address
-        CScript ownerScript = MakeKeyScript();
-        CAssetTransfer ownerTransfer("ALPHA!", OWNER_ASSET_AMOUNT);
-        ownerTransfer.ConstructTransaction(ownerScript);
-        COutPoint ownerOutpoint = AddCoin(coins, ownerScript, 0, 2);
-
-        // Spending tx: P2AH input + owner token input; owner token moves to an output
-        CMutableTransaction mutTx;
-
-        CTxIn p2ahIn;
-        p2ahIn.prevout = p2ahOutpoint;
-        p2ahIn.scriptSig = MakeP2AHScriptSig(preimage);
-        mutTx.vin.push_back(p2ahIn);
-
-        CTxIn ownerIn;
-        ownerIn.prevout = ownerOutpoint;
-        mutTx.vin.push_back(ownerIn);
-
-        // Outputs: RVN destination + owner token moves on
-        mutTx.vout.push_back(CTxOut(50 * COIN, MakeKeyScript()));
-        CScript ownerOutScript = MakeKeyScript();
-        ownerTransfer.ConstructTransaction(ownerOutScript);
-        mutTx.vout.push_back(CTxOut(0, ownerOutScript));
-
-        CTransaction tx(mutTx);
-
-        // The P2AH input is authorized: ALPHA! is present from a key-protected input
-        std::string strError;
-        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(tx, coins, strError), strError);
-    }
-
-    BOOST_AUTO_TEST_CASE(protected_owner_authorizes_p2ah_spend)
-    {
-        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-        const uint256 program = uint256S("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-        CScript legacyOwner = MakeKeyScript();
-        CAssetTransfer("ALPHA!", OWNER_ASSET_AMOUNT).ConstructTransaction(legacyOwner);
-        CScript protectedOwner;
-        BOOST_REQUIRE(BuildPQOnlyAssetScript(legacyOwner, program, protectedOwner));
-
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-        CMutableTransaction spend;
-        spend.vin.emplace_back(AddCoin(coins, MakeP2AHScript(preimage), 50 * COIN, 1));
-        spend.vin.back().scriptSig = MakeP2AHScriptSig(preimage);
-        spend.vin.emplace_back(AddCoin(coins, protectedOwner, 0, 2));
-        spend.vin.emplace_back(AddCoin(coins, GetScriptForWitnessV2PQ(program), COIN, 3));
-        spend.vout.emplace_back(50 * COIN, MakeKeyScript());
-        spend.vout.emplace_back(0, protectedOwner);
-
-        CValidationState state;
-        constexpr int activationHeight = 10;
-        BOOST_REQUIRE(Consensus::CheckTxPQAssets(CTransaction(spend), state, coins, activationHeight));
-        std::string error;
-        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr,
-                                                  activationHeight), error);
-    }
-
-    BOOST_AUTO_TEST_CASE(authorization_no_movement_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH Authorization No Movement Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-
-        COutPoint p2ahOutpoint = AddCoin(coins, MakeP2AHScript(preimage), 50 * COIN, 1);
-
-        // Spending tx: ONLY the P2AH input, no owner token anywhere
-        CMutableTransaction mutTx;
-        CTxIn p2ahIn;
-        p2ahIn.prevout = p2ahOutpoint;
-        p2ahIn.scriptSig = MakeP2AHScriptSig(preimage);
-        mutTx.vin.push_back(p2ahIn);
-        mutTx.vout.push_back(CTxOut(50 * COIN, MakeKeyScript()));
-
-        CTransaction tx(mutTx);
-
-        std::string strError;
-        BOOST_CHECK(!CheckTxAssetAuthInputs(tx, coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-insufficient-owner-movement");
-    }
-
-    BOOST_AUTO_TEST_CASE(authorization_wrong_preimage_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH Authorization Wrong Preimage Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-        CAssetAuthPreimage wrongPreimage = MakePreimage(1, {"BETA!"});
-
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-
-        COutPoint p2ahOutpoint = AddCoin(coins, MakeP2AHScript(preimage), 50 * COIN, 1);
-
-        // Spend revealing the WRONG preimage
-        CMutableTransaction mutTx;
-        CTxIn p2ahIn;
-        p2ahIn.prevout = p2ahOutpoint;
-        p2ahIn.scriptSig = MakeP2AHScriptSig(wrongPreimage);
-        mutTx.vin.push_back(p2ahIn);
-        mutTx.vout.push_back(CTxOut(50 * COIN, MakeKeyScript()));
-
-        CTransaction tx(mutTx);
-
-        std::string strError;
-        BOOST_CHECK(!CheckTxAssetAuthInputs(tx, coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-hash-mismatch");
-    }
-
-    BOOST_AUTO_TEST_CASE(authorization_m_of_n_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH Authorization M of N Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        // 2-of-3 P2AH
-        CAssetAuthPreimage preimage = MakePreimage(2, {"AAA!", "BBB!", "CCC!"});
-
-        // Helper to build the spending tx with the given owner tokens moving
-        auto buildAndCheck = [&](const std::vector<std::string>& vMovingTokens) -> bool {
-            CCoinsView view;
-            CCoinsViewCache coins(&view);
-
-            COutPoint p2ahOutpoint = AddCoin(coins, MakeP2AHScript(preimage), 50 * COIN, 1);
-
-            CMutableTransaction mutTx;
-
-            CTxIn p2ahIn;
-            p2ahIn.prevout = p2ahOutpoint;
-            p2ahIn.scriptSig = MakeP2AHScriptSig(preimage);
-            mutTx.vin.push_back(p2ahIn);
-
-            // Add the owner token inputs and matching outputs
-            uint32_t n = 10;
-            for (const std::string& name : vMovingTokens) {
-                CScript ownerScript = MakeKeyScript();
-                CAssetTransfer ownerTransfer(name, OWNER_ASSET_AMOUNT);
-                ownerTransfer.ConstructTransaction(ownerScript);
-                COutPoint ownerOutpoint = AddCoin(coins, ownerScript, 0, n++);
-
-                CTxIn ownerIn;
-                ownerIn.prevout = ownerOutpoint;
-                mutTx.vin.push_back(ownerIn);
-
-                CScript ownerOutScript = MakeKeyScript();
-                ownerTransfer.ConstructTransaction(ownerOutScript);
-                mutTx.vout.push_back(CTxOut(0, ownerOutScript));
-            }
-
-            mutTx.vout.push_back(CTxOut(50 * COIN, MakeKeyScript()));
-
-            CTransaction tx(mutTx);
-            std::string strError;
-            return CheckTxAssetAuthInputs(tx, coins, strError);
-        };
-
-        // 0 or 1 of 3 moving: not enough
-        BOOST_CHECK(!buildAndCheck({}));
-        BOOST_CHECK(!buildAndCheck({"AAA!"}));
-
-        // 2 of 3 moving: authorized
-        BOOST_CHECK(buildAndCheck({"AAA!", "BBB!"}));
-        BOOST_CHECK(buildAndCheck({"AAA!", "CCC!"}));
-        BOOST_CHECK(buildAndCheck({"BBB!", "CCC!"}));
-
-        // All 3 moving: authorized
-        BOOST_CHECK(buildAndCheck({"AAA!", "BBB!", "CCC!"}));
-
-        // Wrong tokens moving: not authorized
-        BOOST_CHECK(!buildAndCheck({"XXX!", "YYY!"}));
-    }
-
-    BOOST_AUTO_TEST_CASE(authorization_chaining_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH Authorization Chaining Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        // ROOT! authorizes P2AH(ROOT!) which holds LEAF!
-        // LEAF! authorizes P2AH(LEAF!) which holds RVN
-        CAssetAuthPreimage rootPreimage = MakePreimage(1, {"ROOT!"});
-        CAssetAuthPreimage leafPreimage = MakePreimage(1, {"LEAF!"});
-
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-
-        // Coin 1: ROOT! at a key address
-        CScript rootScript = MakeKeyScript();
-        CAssetTransfer rootTransfer("ROOT!", OWNER_ASSET_AMOUNT);
-        rootTransfer.ConstructTransaction(rootScript);
-        COutPoint rootOutpoint = AddCoin(coins, rootScript, 0, 1);
-
-        // Coin 2: LEAF! held at P2AH(ROOT!)
-        CScript leafScript = MakeP2AHScript(rootPreimage);
-        CAssetTransfer leafTransfer("LEAF!", OWNER_ASSET_AMOUNT);
-        leafTransfer.ConstructTransaction(leafScript);
-        COutPoint leafOutpoint = AddCoin(coins, leafScript, 0, 2);
-
-        // Coin 3: RVN held at P2AH(LEAF!)
-        COutPoint rvnOutpoint = AddCoin(coins, MakeP2AHScript(leafPreimage), 5 * COIN, 3);
-
-        // The chained spending transaction
-        auto buildTx = [&](bool fIncludeRoot) -> CTransaction {
-            CMutableTransaction mutTx;
-
-            if (fIncludeRoot) {
-                CTxIn rootIn;
-                rootIn.prevout = rootOutpoint;
-                mutTx.vin.push_back(rootIn);
-            }
-
-            CTxIn leafIn;
-            leafIn.prevout = leafOutpoint;
-            leafIn.scriptSig = MakeP2AHScriptSig(rootPreimage);
-            mutTx.vin.push_back(leafIn);
-
-            CTxIn rvnIn;
-            rvnIn.prevout = rvnOutpoint;
-            rvnIn.scriptSig = MakeP2AHScriptSig(leafPreimage);
-            mutTx.vin.push_back(rvnIn);
-
-            // Outputs: both owner tokens move on, RVN to a destination
-            if (fIncludeRoot) {
-                CScript rootOutScript = MakeKeyScript();
-                rootTransfer.ConstructTransaction(rootOutScript);
-                mutTx.vout.push_back(CTxOut(0, rootOutScript));
-            }
-
-            // LEAF! returns to P2AH(ROOT!) so the chain can be spent again from the leaf P2AH
-            CScript leafOutScript = MakeP2AHScript(rootPreimage);
-            leafTransfer.ConstructTransaction(leafOutScript);
-            mutTx.vout.push_back(CTxOut(0, leafOutScript));
-
-            mutTx.vout.push_back(CTxOut(5 * COIN, MakeKeyScript()));
-
-            return CTransaction(mutTx);
-        };
-
-        // With ROOT! in the tx: the whole chain is authorized
-        std::string strError;
-        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(buildTx(true), coins, strError), strError);
-
-        // Without ROOT!: LEAF! can't move, so the RVN can't be spent either
-        BOOST_CHECK(!CheckTxAssetAuthInputs(buildTx(false), coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-insufficient-owner-movement");
-    }
-
-    BOOST_AUTO_TEST_CASE(authorization_cycle_rejected_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH Authorization Cycle Rejected Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        // Cycle: AAA! held at P2AH(BBB!), BBB! held at P2AH(AAA!).
-        // Neither has a key-protected root, so neither can ever be authorized
-        CAssetAuthPreimage aPreimage = MakePreimage(1, {"AAA!"});
-        CAssetAuthPreimage bPreimage = MakePreimage(1, {"BBB!"});
-
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-
-        // AAA! held at P2AH(BBB!)
-        CScript aScript = MakeP2AHScript(bPreimage);
-        CAssetTransfer aTransfer("AAA!", OWNER_ASSET_AMOUNT);
-        aTransfer.ConstructTransaction(aScript);
-        COutPoint aOutpoint = AddCoin(coins, aScript, 0, 1);
-
-        // BBB! held at P2AH(AAA!)
-        CScript bScript = MakeP2AHScript(aPreimage);
-        CAssetTransfer bTransfer("BBB!", OWNER_ASSET_AMOUNT);
-        bTransfer.ConstructTransaction(bScript);
-        COutPoint bOutpoint = AddCoin(coins, bScript, 0, 2);
-
-        // Try to spend both in one tx (each token "moves")
-        CMutableTransaction mutTx;
-
-        CTxIn aIn;
-        aIn.prevout = aOutpoint;
-        aIn.scriptSig = MakeP2AHScriptSig(bPreimage);
-        mutTx.vin.push_back(aIn);
-
-        CTxIn bIn;
-        bIn.prevout = bOutpoint;
-        bIn.scriptSig = MakeP2AHScriptSig(aPreimage);
-        mutTx.vin.push_back(bIn);
-
-        CScript aOutScript = MakeKeyScript();
-        aTransfer.ConstructTransaction(aOutScript);
-        mutTx.vout.push_back(CTxOut(0, aOutScript));
-
-        CScript bOutScript = MakeKeyScript();
-        bTransfer.ConstructTransaction(bOutScript);
-        mutTx.vout.push_back(CTxOut(0, bOutScript));
-
-        CTransaction tx(mutTx);
-
-        // The cycle has no key-protected root: rejected
-        std::string strError;
-        BOOST_CHECK(!CheckTxAssetAuthInputs(tx, coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-insufficient-owner-movement");
-    }
-
-    BOOST_AUTO_TEST_CASE(authorization_one_token_many_inputs_test)
-    {
-        BOOST_TEST_MESSAGE("Running P2AH One Token Authorizes Many Inputs Test");
-
-        SelectParams(CBaseChainParams::MAIN);
-
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-
-        // Three P2AH UTXOs at the same address
-        COutPoint p2ah1 = AddCoin(coins, MakeP2AHScript(preimage), 10 * COIN, 1);
-        COutPoint p2ah2 = AddCoin(coins, MakeP2AHScript(preimage), 20 * COIN, 2);
-        COutPoint p2ah3 = AddCoin(coins, MakeP2AHScript(preimage), 30 * COIN, 3);
-
-        // The owner token
-        CScript ownerScript = MakeKeyScript();
-        CAssetTransfer ownerTransfer("ALPHA!", OWNER_ASSET_AMOUNT);
-        ownerTransfer.ConstructTransaction(ownerScript);
-        COutPoint ownerOutpoint = AddCoin(coins, ownerScript, 0, 4);
-
-        // One tx spends all three P2AH UTXOs with a single ALPHA! movement
-        CMutableTransaction mutTx;
-        for (const COutPoint& outpoint : {p2ah1, p2ah2, p2ah3}) {
-            CTxIn in;
-            in.prevout = outpoint;
-            in.scriptSig = MakeP2AHScriptSig(preimage);
-            mutTx.vin.push_back(in);
-        }
-
-        CTxIn ownerIn;
-        ownerIn.prevout = ownerOutpoint;
-        mutTx.vin.push_back(ownerIn);
-
-        mutTx.vout.push_back(CTxOut(60 * COIN, MakeKeyScript()));
-        CScript ownerOutScript = MakeKeyScript();
-        ownerTransfer.ConstructTransaction(ownerOutScript);
-        mutTx.vout.push_back(CTxOut(0, ownerOutScript));
-
-        CTransaction tx(mutTx);
-
-        std::string strError;
-        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(tx, coins, strError), strError);
-    }
-
-    // Helper: raw bytes replicating the wire serialization of a preimage,
-    // with controllable compactsize encodings for framing-fuzz cases
-    static std::vector<unsigned char> RawPreimageBytes(uint8_t nRequired, const std::vector<std::string>& vNames)
-    {
-        auto pushSize = [](std::vector<unsigned char>& out, uint64_t n) {
-            if (n < 253) {
-                out.push_back((unsigned char)n);
-            } else if (n <= 0xffffU) {
-                out.push_back(253);
-                out.push_back((unsigned char)(n & 0xff));
-                out.push_back((unsigned char)((n >> 8) & 0xff));
-            } else {
-                out.push_back(254);
-                for (int k = 0; k < 4; k++)
-                    out.push_back((unsigned char)((n >> (8 * k)) & 0xff));
-            }
-        };
-        std::vector<unsigned char> out;
-        out.push_back(nRequired);
-        pushSize(out, vNames.size());
-        for (const std::string& name : vNames) {
-            pushSize(out, name.size());
-            out.insert(out.end(), name.begin(), name.end());
-        }
-        return out;
     }
 
     BOOST_AUTO_TEST_CASE(preimage_framing_accepts_canonical_test)
@@ -711,54 +320,6 @@ BOOST_FIXTURE_TEST_SUITE(assetauth_tests, BasicTestingSetup)
         BOOST_CHECK(!AssetAuthPreimageFromScriptSig(twoPush, preimage));
     }
 
-    BOOST_AUTO_TEST_CASE(checktxassets_activation_context_test)
-    {
-        // F-01 regression: a spend of a P2AH-shaped output is legacy-script
-        // semantics before activation (must be ACCEPTED like an old node) and
-        // authorization-enforced once the deployment is active for the
-        // validation context.
-        SelectParams(CBaseChainParams::MAIN);
-
-        CAssetAuthPreimage pre = MakePreimage(1, {"UNIT!"});
-        CScript p2ahScript;
-        pre.ConstructTransaction(p2ahScript);
-
-        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-        ss << pre;
-        std::vector<unsigned char> raw(ss.begin(), ss.end());
-
-        CCoinsView baseView;
-        CCoinsViewCache coins(&baseView);
-        CTxOut txOut(1 * COIN, p2ahScript);
-        COutPoint outpoint(uint256S("BB21CB9A63BE0019171456252989A459A7D0A5F494735278290079D22AB704A"), 0);
-        coins.AddCoin(outpoint, Coin(txOut, 100, 0), true);
-
-        CMutableTransaction mutTx;
-        CTxIn in;
-        in.prevout = outpoint;
-        CScript sig;
-        sig << raw;
-        in.scriptSig = sig;
-        mutTx.vin.push_back(in);
-        mutTx.vout.emplace_back(CTxOut(1 * COIN - 5000,
-            GetScriptForDestination(DecodeDestination(GetParams().GlobalBurnAddress()))));
-
-        CTransaction tx(mutTx);
-        CValidationState state;
-        std::vector<std::pair<std::string, uint256>> reissue;
-
-        // Legacy (pre-activation) context: old nodes accept this hashlock spend.
-        BOOST_CHECK_MESSAGE(Consensus::CheckTxAssets(tx, state, coins, nullptr, false, reissue, false, true,
-                                nullptr, 0, nullptr, nullptr, /*fAssetAuthDeployed=*/false),
-                            "pre-activation legacy-semantics spend must be accepted (F-01)");
-
-        // Deployed context with no owner movement: authorization must fail.
-        CValidationState state2;
-        BOOST_CHECK_MESSAGE(!Consensus::CheckTxAssets(tx, state2, coins, nullptr, false, reissue, false, true,
-                                nullptr, 0, nullptr, nullptr, /*fAssetAuthDeployed=*/true),
-                            "deployed context must enforce owner movement");
-    }
-
     BOOST_AUTO_TEST_CASE(preimage_strict_decoder_canonical_test)
     {
         auto sz = [](std::vector<unsigned char>& v, uint64_t n) {
@@ -816,22 +377,376 @@ BOOST_FIXTURE_TEST_SUITE(assetauth_tests, BasicTestingSetup)
         BOOST_CHECK_EQUAL(decoded.vprevout.size(), nCount);
     }
 
+    // ---------------- RIP-25 P2AH: native witness v4 and P2AH-held assets ----------------
+
+    BOOST_AUTO_TEST_CASE(script_recognition_test)
+    {
+        SelectParams(CBaseChainParams::MAIN);
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        const CScript script = MakeP2AHScript(preimage);
+
+        // Native witness v4: OP_4 <32-byte SHA256(preimage)>
+        BOOST_CHECK_EQUAL(script.size(), 34U);
+        BOOST_CHECK(script.IsPayToAssetAuthHash());
+        BOOST_CHECK(script.IsAssetAuthScript());
+        BOOST_CHECK(!script.IsP2AHHeldAssetScript());
+        int witnessVersion = -1;
+        std::vector<unsigned char> witnessProgram;
+        BOOST_CHECK(script.IsWitnessProgram(witnessVersion, witnessProgram));
+        BOOST_CHECK_EQUAL(witnessVersion, 4);
+        BOOST_CHECK(uint256(witnessProgram) == preimage.GetHash());
+
+        txnouttype whichType;
+        std::vector<std::vector<unsigned char>> vSolutions;
+        BOOST_CHECK(Solver(script, whichType, vSolutions));
+        BOOST_CHECK_EQUAL(whichType, TX_ASSET_AUTH);
+        BOOST_CHECK(uint256(vSolutions[0]) == preimage.GetHash());
+
+        CTxDestination dest;
+        BOOST_CHECK(ExtractDestination(script, dest));
+        const CAssetAuthID* id = boost::get<CAssetAuthID>(&dest);
+        BOOST_REQUIRE(id != nullptr);
+        BOOST_CHECK(*id == CAssetAuthID(preimage.GetHash()));
+        BOOST_CHECK(GetScriptForDestination(dest) == script);
+
+        // bech32m witness-v4 address round trip
+        const std::string address = EncodeDestination(dest);
+        BOOST_CHECK(!address.empty());
+        const CTxDestination decoded = DecodeDestination(address);
+        const CAssetAuthID* decodedId = boost::get<CAssetAuthID>(&decoded);
+        BOOST_CHECK(decodedId != nullptr && *decodedId == *id);
+
+        uint256 hash;
+        BOOST_CHECK(AssetAuthHashFromScript(script, hash));
+        BOOST_CHECK(hash == preimage.GetHash());
+
+        // An asset held by the P2AH uses the protected OP_1 OP_4 form
+        const CScript held = MakeHeld(preimage, "SOMEASSET", 100 * COIN);
+        BOOST_CHECK(held.IsP2AHHeldAssetScript());
+        BOOST_CHECK(!held.IsPayToAssetAuthHash());
+        BOOST_CHECK(held.IsAssetScript());
+        uint256 heldProgram;
+        int heldVersion = 0;
+        BOOST_CHECK(GetPQAssetProgramVersion(held, heldProgram, heldVersion));
+        BOOST_CHECK_EQUAL(heldVersion, 4);
+        BOOST_CHECK(heldProgram == preimage.GetHash());
+        BOOST_CHECK(AssetAuthHashFromScript(held, hash) && hash == preimage.GetHash());
+
+        // The old 25-byte HASH160 template is no longer P2AH
+        CScript legacy;
+        legacy << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 0x11) << OP_EQUAL << OP_NIP;
+        BOOST_CHECK(!legacy.IsPayToAssetAuthHash());
+        BOOST_CHECK(!legacy.IsAssetAuthScript());
+    }
+
+    BOOST_AUTO_TEST_CASE(pq_key_owner_authorizes_native_p2ah)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        AddNativeP2AHInput(coins, spend, preimage, 1);
+        const uint256 program = Program(7);
+        AddPQRoot(coins, spend, "ALPHA!", program, 2, 2);
+        spend.vout.emplace_back(50 * COIN, MakeKeyScript());
+        spend.vout.emplace_back(0, MakeProtected("ALPHA!", OWNER_ASSET_AMOUNT, program, 2));
+
+        CValidationState state;
+        BOOST_REQUIRE(Consensus::CheckTxPQAssets(CTransaction(spend), state, coins, ACTIVATION, nullptr, true));
+        std::string error;
+        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION), error);
+    }
+
+    BOOST_AUTO_TEST_CASE(pq_script_owner_authorizes_native_p2ah)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        AddNativeP2AHInput(coins, spend, preimage, 1);
+        const uint256 program = Program(8);
+        AddPQRoot(coins, spend, "ALPHA!", program, 3, 2);
+        spend.vout.emplace_back(50 * COIN, MakeKeyScript());
+
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(Consensus::CheckTxPQAssets(CTransaction(spend), state, coins, ACTIVATION, nullptr, true),
+                              state.GetRejectReason());
+        std::string error;
+        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION), error);
+    }
+
+    BOOST_AUTO_TEST_CASE(classical_owner_is_not_a_root)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        AddNativeP2AHInput(coins, spend, preimage, 1);
+        CScript classicalOwner = MakeKeyScript();
+        CAssetTransfer("ALPHA!", OWNER_ASSET_AMOUNT).ConstructTransaction(classicalOwner);
+        spend.vin.emplace_back(AddCoin(coins, classicalOwner, 0, 2));
+        spend.vout.emplace_back(50 * COIN, MakeKeyScript());
+
+        std::string error;
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-insufficient-owner-movement");
+    }
+
+    BOOST_AUTO_TEST_CASE(owner_created_before_pq_activation_is_not_a_root)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        AddNativeP2AHInput(coins, spend, preimage, 1);
+        const uint256 program = Program(9);
+        // A protected-form coin created before the PQ asset height is not protected by an anchor rule
+        spend.vin.emplace_back(AddCoin(coins, MakeProtected("ALPHA!", OWNER_ASSET_AMOUNT, program, 2), 0, 2, ACTIVATION - 1));
+        spend.vout.emplace_back(50 * COIN, MakeKeyScript());
+
+        std::string error;
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-insufficient-owner-movement");
+    }
+
+    BOOST_AUTO_TEST_CASE(no_owner_movement_rejected)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        AddNativeP2AHInput(coins, spend, preimage, 1);
+        spend.vout.emplace_back(50 * COIN, MakeKeyScript());
+        std::string error;
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-insufficient-owner-movement");
+
+        // Moving a different owner token does not help
+        CMutableTransaction other = spend;
+        AddPQRoot(coins, other, "BETA!", Program(10), 2, 2);
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(other), coins, error, nullptr, ACTIVATION));
+    }
+
+    BOOST_AUTO_TEST_CASE(preimage_placement_and_hash)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        const CAssetAuthPreimage other = MakePreimage(1, {"BETA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        std::string error;
+
+        // Native P2AH: the preimage must be the only witness item and the scriptSig empty
+        CMutableTransaction spend;
+        AddNativeP2AHInput(coins, spend, preimage, 1);
+        AddPQRoot(coins, spend, "ALPHA!", Program(11), 2, 2);
+        CMutableTransaction inScriptSig = spend;
+        inScriptSig.vin[0].scriptSig = MakeP2AHScriptSig(preimage);
+        inScriptSig.vin[0].scriptWitness.SetNull();
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(inScriptSig), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-bad-preimage");
+
+        // A canonical preimage for a different set does not hash to the commitment
+        CMutableTransaction wrong = spend;
+        wrong.vin[0].scriptWitness.stack = {RawPreimage(other)};
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(wrong), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-hash-mismatch");
+
+        // P2AH-held asset: the preimage must be the only scriptSig push, with no witness
+        CMutableTransaction heldSpend;
+        heldSpend.vin.emplace_back(AddCoin(coins, MakeHeld(preimage, "GOLD", 100 * COIN), 0, 20));
+        heldSpend.vin.back().scriptSig = MakeP2AHScriptSig(preimage);
+        AddPQRoot(coins, heldSpend, "ALPHA!", Program(12), 2, 21);
+        heldSpend.vout.emplace_back(0, MakeProtected("GOLD", 100 * COIN, Program(13), 2));
+        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(heldSpend), coins, error, nullptr, ACTIVATION), error);
+
+        CMutableTransaction heldWitness = heldSpend;
+        heldWitness.vin[0].scriptSig = CScript();
+        heldWitness.vin[0].scriptWitness.stack = {RawPreimage(preimage)};
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(heldWitness), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-bad-preimage");
+
+        CMutableTransaction heldWrong = heldSpend;
+        heldWrong.vin[0].scriptSig = MakeP2AHScriptSig(other);
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(heldWrong), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-hash-mismatch");
+    }
+
+    BOOST_AUTO_TEST_CASE(m_of_n_threshold)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(2, {"AAA!", "BBB!", "CCC!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        std::string error;
+
+        CMutableTransaction one;
+        AddNativeP2AHInput(coins, one, preimage, 1);
+        AddPQRoot(coins, one, "AAA!", Program(20), 2, 2);
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(one), coins, error, nullptr, ACTIVATION));
+
+        CMutableTransaction two = one;
+        AddPQRoot(coins, two, "CCC!", Program(21), 3, 4);
+        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(two), coins, error, nullptr, ACTIVATION), error);
+    }
+
+    BOOST_AUTO_TEST_CASE(chaining_through_p2ah_held_owner_tokens)
+    {
+        // A! at a PQ key; P2AH(A!) holds B!; P2AH(B!) holds GOLD. One anchor, at the root key.
+        const CAssetAuthPreimage holdsB = MakePreimage(1, {"AAA!"});
+        const CAssetAuthPreimage holdsGold = MakePreimage(1, {"BBB!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+
+        spend.vin.emplace_back(AddCoin(coins, MakeHeld(holdsGold, "GOLD", 100 * COIN), 0, 1));
+        spend.vin.back().scriptSig = MakeP2AHScriptSig(holdsGold);
+        spend.vin.emplace_back(AddCoin(coins, MakeHeld(holdsB, "BBB!", OWNER_ASSET_AMOUNT), 0, 2));
+        spend.vin.back().scriptSig = MakeP2AHScriptSig(holdsB);
+        const uint256 root = Program(30);
+        AddPQRoot(coins, spend, "AAA!", root, 2, 3);
+
+        spend.vout.emplace_back(0, MakeProtected("GOLD", 100 * COIN, Program(31), 2));
+        spend.vout.emplace_back(0, MakeHeld(holdsB, "BBB!", OWNER_ASSET_AMOUNT));
+        spend.vout.emplace_back(0, MakeProtected("AAA!", OWNER_ASSET_AMOUNT, root, 2));
+
+        CValidationState state;
+        BOOST_REQUIRE_MESSAGE(Consensus::CheckTxPQAssets(CTransaction(spend), state, coins, ACTIVATION, nullptr, true),
+                              state.GetRejectReason());
+        std::string error;
+        std::vector<CAssetAuthInputInfo> info;
+        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(spend), coins, error, &info, ACTIVATION), error);
+        BOOST_CHECK_EQUAL(info.size(), 2U);
+
+        // Without the root token the chain cannot start
+        CMutableTransaction noRoot = spend;
+        noRoot.vin.resize(2);
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(noRoot), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-insufficient-owner-movement");
+    }
+
+    BOOST_AUTO_TEST_CASE(cycle_without_pq_root_rejected)
+    {
+        // P2AH(Y!) holds X!, P2AH(X!) holds Y!: no PQ root, no progress
+        const CAssetAuthPreimage needsY = MakePreimage(1, {"YYY!"});
+        const CAssetAuthPreimage needsX = MakePreimage(1, {"XXX!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        spend.vin.emplace_back(AddCoin(coins, MakeHeld(needsY, "XXX!", OWNER_ASSET_AMOUNT), 0, 1));
+        spend.vin.back().scriptSig = MakeP2AHScriptSig(needsY);
+        spend.vin.emplace_back(AddCoin(coins, MakeHeld(needsX, "YYY!", OWNER_ASSET_AMOUNT), 0, 2));
+        spend.vin.back().scriptSig = MakeP2AHScriptSig(needsX);
+        std::string error;
+        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION));
+        BOOST_CHECK_EQUAL(error, "bad-txns-assetauth-insufficient-owner-movement");
+    }
+
+    BOOST_AUTO_TEST_CASE(one_token_authorizes_many_inputs)
+    {
+        const CAssetAuthPreimage a = MakePreimage(1, {"ALPHA!"});
+        const CAssetAuthPreimage b = MakePreimage(1, {"ALPHA!", "BETA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        AddNativeP2AHInput(coins, spend, a, 1);
+        AddNativeP2AHInput(coins, spend, a, 2);
+        AddNativeP2AHInput(coins, spend, b, 3);
+        AddPQRoot(coins, spend, "ALPHA!", Program(40), 2, 4);
+        std::string error;
+        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION), error);
+    }
+
+    BOOST_AUTO_TEST_CASE(p2sh_wrapping_is_not_p2ah)
+    {
+        // A P2SH output whose redeem script is a P2AH script is just P2SH: no owner rules apply,
+        // and nothing about it can satisfy or bypass a P2AH commitment.
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        const CScript redeem = MakeP2AHScript(preimage);
+        const CScript p2sh = GetScriptForDestination(CScriptID(redeem));
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CMutableTransaction spend;
+        spend.vin.emplace_back(AddCoin(coins, p2sh, COIN, 1));
+        spend.vin.back().scriptSig = CScript() << RawPreimage(preimage) << ToByteVector(redeem);
+        BOOST_CHECK(!AssetAuthSpendNeedsOwnerRules(CTransaction(spend), coins, true));
+        std::string error;
+        BOOST_CHECK(CheckTxAssetAuthInputs(CTransaction(spend), coins, error, nullptr, ACTIVATION));
+    }
+
+    BOOST_AUTO_TEST_CASE(protected_forms_and_anchor_rules)
+    {
+        const CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
+        CCoinsView view;
+        CCoinsViewCache coins(&view);
+        CValidationState state;
+
+        // P2AH-held outputs are valid only once P2AH is active
+        CMutableTransaction create;
+        create.vout.emplace_back(0, MakeHeld(preimage, "GOLD", 5 * COIN));
+        BOOST_CHECK(Consensus::CheckTxPQAssets(CTransaction(create), state, coins, ACTIVATION, nullptr, true));
+        CValidationState stateOff;
+        BOOST_CHECK(!Consensus::CheckTxPQAssets(CTransaction(create), stateOff, coins, ACTIVATION, nullptr, false));
+        BOOST_CHECK_EQUAL(stateOff.GetRejectReason(), "bad-pq-asset-output");
+
+        // A PQ-script asset needs a witness-v3 anchor with the same program; a v2 anchor
+        // with the same 32 bytes does not count.
+        const uint256 program = Program(50);
+        CMutableTransaction spendScriptAsset;
+        spendScriptAsset.vin.emplace_back(AddCoin(coins, MakeProtected("GOLD", 5 * COIN, program, 3), 0, 60));
+        spendScriptAsset.vin.emplace_back(AddCoin(coins, GetScriptForWitnessV2PQ(program), COIN, 61));
+        spendScriptAsset.vout.emplace_back(0, MakeProtected("GOLD", 5 * COIN, Program(51), 2));
+        CValidationState stateV2;
+        BOOST_CHECK(!Consensus::CheckTxPQAssets(CTransaction(spendScriptAsset), stateV2, coins, ACTIVATION, nullptr, true));
+        BOOST_CHECK_EQUAL(stateV2.GetRejectReason(), "bad-pq-asset-anchor");
+        spendScriptAsset.vin.emplace_back(AddCoin(coins, CScript() << OP_3 << ToByteVector(program), COIN, 62));
+        CValidationState stateV3;
+        BOOST_CHECK_MESSAGE(Consensus::CheckTxPQAssets(CTransaction(spendScriptAsset), stateV3, coins, ACTIVATION, nullptr, true),
+                            stateV3.GetRejectReason());
+
+        // A P2AH-held asset input needs no anchor (its preimage is checked by the owner rules)
+        CMutableTransaction spendHeld;
+        spendHeld.vin.emplace_back(AddCoin(coins, MakeHeld(preimage, "GOLD", 5 * COIN), 0, 70));
+        spendHeld.vin.back().scriptSig = MakeP2AHScriptSig(preimage);
+        spendHeld.vout.emplace_back(0, MakeProtected("GOLD", 5 * COIN, Program(52), 2));
+        CValidationState stateHeld;
+        bool fProtected = false;
+        BOOST_CHECK(Consensus::CheckTxPQAssets(CTransaction(spendHeld), stateHeld, coins, ACTIVATION, &fProtected, true));
+        BOOST_CHECK(fProtected);
+        BOOST_CHECK(AssetAuthSpendNeedsOwnerRules(CTransaction(spendHeld), coins, true));
+    }
+
+    BOOST_AUTO_TEST_CASE(checktxassets_activation_context_test)
+    {
+        // A native P2AH spend runs the owner rules only where the deployment is active.
+        SelectParams(CBaseChainParams::MAIN);
+        const CAssetAuthPreimage pre = MakePreimage(1, {"UNIT!"});
+        CCoinsView baseView;
+        CCoinsViewCache coins(&baseView);
+        CMutableTransaction mutTx;
+        AddNativeP2AHInput(coins, mutTx, pre, 1);
+        mutTx.vout.emplace_back(CTxOut(1 * COIN - 5000, MakeKeyScript()));
+        const CTransaction tx(mutTx);
+        std::vector<std::pair<std::string, uint256>> reissue;
+
+        CValidationState state;
+        BOOST_CHECK(Consensus::CheckTxAssets(tx, state, coins, nullptr, false, reissue, false, true,
+                                             nullptr, 0, nullptr, nullptr, /*fAssetAuthDeployed=*/false));
+        CValidationState state2;
+        BOOST_CHECK(!Consensus::CheckTxAssets(tx, state2, coins, nullptr, false, reissue, false, true,
+                                              nullptr, 0, nullptr, nullptr, /*fAssetAuthDeployed=*/true));
+    }
+
     BOOST_AUTO_TEST_CASE(keystore_strict_preimage_contract_test)
     {
-        // F-07 regression: the keystore enforces the same strict contract as
-        // consensus, which also covers the wallet DB load path.
         CBasicKeyStore ks;
-        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-        ss << MakePreimage(1, {"AAAA!"});
-        std::vector<unsigned char> canon(ss.begin(), ss.end());
-
-        uint160 id = Hash160(canon);
+        const std::vector<unsigned char> canon = RawPreimage(MakePreimage(1, {"AAAA!"}));
+        uint256 id;
+        CSHA256().Write(canon.data(), canon.size()).Finalize(id.begin());
         BOOST_CHECK(ks.AddAssetAuthPreimage(canon));
         std::vector<unsigned char> got;
         BOOST_CHECK(ks.GetAssetAuthPreimage(id, got));
         BOOST_CHECK(got == canon);
+        BOOST_CHECK(id == MakePreimage(1, {"AAAA!"}).GetHash());
 
-        // Trailing byte: decodable but non-canonical -> rejected at ingress
         std::vector<unsigned char> bad(canon);
         bad.push_back(0x00);
         BOOST_CHECK(!ks.AddAssetAuthPreimage(bad));
@@ -839,265 +754,34 @@ BOOST_FIXTURE_TEST_SUITE(assetauth_tests, BasicTestingSetup)
 
     BOOST_AUTO_TEST_CASE(authorization_worklist_scaling_test)
     {
-        // F-04: deep reverse-order dependency chains authorize via the
-        // name->pending reverse index. Correctness at several depths plus a
-        // loose wall-clock scaling sanity check (warn-only to avoid flaky CI).
+        // Deep chains of P2AH-held owner tokens authorize through the reverse index.
         SelectParams(CBaseChainParams::MAIN);
-
-        auto padName = [](size_t i) {
-            std::string n = "WLIST";
+        auto name = [](size_t i) {
             std::string num = std::to_string(i);
             while (num.size() < 6) num.insert(num.begin(), '0');
-            return n + num + "!";
+            return "WLIST" + num + "!";
         };
-
         double tPrev = 0.0;
         for (size_t nDepth : {250u, 500u, 1000u}) {
             CCoinsView baseView;
             CCoinsViewCache coins(&baseView);
-
-            auto mkName = [&](size_t i) { return padName(i); };
-
-            // root seed coin (non-P2AH) holding R_0
-            CScript rootScript = GetScriptForDestination(
-                DecodeDestination(GetParams().GlobalBurnAddress()));
-            {
-                // The seed root supplies the FIRST requirement; each pending
-                // then propagates the NEXT name via its held token.
-                CAssetTransfer tr(mkName(1), 1);
-                tr.ConstructTransaction(rootScript);
-            }
-            COutPoint rootOp(uint256S("1111111111111111111111111111111111111111111111111111111111111111"), 0);
-            coins.AddCoin(rootOp, Coin(CTxOut(0, rootScript), 100, 0), true);
-
-            std::vector<CAssetAuthPreimage> pres;
-            pres.reserve(nDepth);
-            for (size_t i = 1; i <= nDepth; i++) {
-                pres.push_back(MakePreimage(1, {mkName(i)}));
-                CScript sc;
-                pres.back().ConstructTransaction(sc);
-                CAssetTransfer tr(mkName(i + 1), 1); // token HELD at this output
-                tr.ConstructTransaction(sc);
-                COutPoint op(ArithToUint256(UintToArith256(
-                    uint256S("2222222222222222222222222222222222222222222222222222222222222222")) +
-                    arith_uint256(i)), 0);
-                coins.AddCoin(op, Coin(CTxOut(0, sc), 100, 0), true);
-            }
-
             CMutableTransaction mutTx;
-            CTxIn rootIn; rootIn.prevout = rootOp;
-            mutTx.vin.push_back(rootIn);
+            AddPQRoot(coins, mutTx, name(1), Program(99), 2, 1000000);
             for (size_t i = 1; i <= nDepth; i++) {
-                CTxIn in;
-                in.prevout = COutPoint(ArithToUint256(UintToArith256(
-                    uint256S("2222222222222222222222222222222222222222222222222222222222222222")) +
-                    arith_uint256(i)), 0);
-                CScript sig;
-                CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
-                ss << pres[i - 1];
-                sig << std::vector<unsigned char>(ss.begin(), ss.end());
-                in.scriptSig = sig;
-                mutTx.vin.push_back(in);
+                const CAssetAuthPreimage pre = MakePreimage(1, {name(i)});
+                mutTx.vin.emplace_back(AddCoin(coins, MakeHeld(pre, name(i + 1), OWNER_ASSET_AMOUNT), 0, (uint32_t)i));
+                mutTx.vin.back().scriptSig = MakeP2AHScriptSig(pre);
             }
-            CTransaction tx(mutTx);
-
+            const CTransaction tx(mutTx);
             auto t0 = std::chrono::steady_clock::now();
             std::string err;
-            std::vector<CAssetAuthInputInfo> vInfo;
-            bool ok = CheckTxAssetAuthInputs(tx, coins, err, &vInfo);
-            auto ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - t0).count();
-
+            const bool ok = CheckTxAssetAuthInputs(tx, coins, err, nullptr, ACTIVATION);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             BOOST_CHECK_MESSAGE(ok, "deep chain must authorize: " + err);
-            BOOST_TEST_MESSAGE("worklist depth=" << nDepth << " elapsed=" << ms << "ms");
             if (tPrev > 0)
-                BOOST_WARN_MESSAGE(ms < tPrev * 12.0,
-                                   "scaling looks worse than linear-ish: " << tPrev << "ms -> " << ms << "ms");
+                BOOST_WARN_MESSAGE(ms < tPrev * 12.0, "scaling looks worse than linear-ish: " << tPrev << "ms -> " << ms << "ms");
             tPrev = std::max(ms, 0.05);
         }
-    }
-
-    BOOST_AUTO_TEST_CASE(authorizer_requires_checksig_prefix_test)
-    {
-        SelectParams(CBaseChainParams::MAIN);
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-        COutPoint p2ahOutpoint = AddCoin(coins, MakeP2AHScript(preimage), 50 * COIN, 11);
-
-        CScript weak;
-        for (int i = 0; i < 24; ++i)
-            weak << OP_NOP;
-        weak << OP_TRUE;
-        BOOST_CHECK_EQUAL(weak.size(), 25u);
-        CAssetTransfer ownerTransfer("ALPHA!", OWNER_ASSET_AMOUNT);
-        ownerTransfer.ConstructTransaction(weak);
-        BOOST_CHECK(weak.IsAssetScript());
-        BOOST_CHECK(!weak.IsAssetAuthAuthorizerScript());
-        COutPoint ownerOutpoint = AddCoin(coins, weak, 0, 12);
-
-        CMutableTransaction mutTx;
-        CTxIn p2ahIn;
-        p2ahIn.prevout = p2ahOutpoint;
-        p2ahIn.scriptSig = MakeP2AHScriptSig(preimage);
-        mutTx.vin.push_back(p2ahIn);
-        CTxIn ownerIn;
-        ownerIn.prevout = ownerOutpoint;
-        mutTx.vin.push_back(ownerIn);
-        CScript ownerOut = MakeKeyScript();
-        ownerTransfer.ConstructTransaction(ownerOut);
-        mutTx.vout.push_back(CTxOut(0, ownerOut));
-        mutTx.vout.push_back(CTxOut(50 * COIN, MakeKeyScript()));
-
-        std::string strError;
-        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(mutTx), coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-insufficient-owner-movement");
-    }
-
-    BOOST_AUTO_TEST_CASE(p2sh_wrapped_assetauth_requires_owner_test)
-    {
-        SelectParams(CBaseChainParams::MAIN);
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-        CScript redeem = MakeP2AHScript(preimage);
-        CScript p2sh = GetScriptForDestination(CScriptID(redeem));
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-        uint256 hash = uint256S("0505050505050505050505050505050505050505050505050505050505050505");
-        COutPoint outpoint(hash, 0);
-        coins.AddCoin(outpoint, Coin(CTxOut(50 * COIN, p2sh), MEMPOOL_HEIGHT, false), true);
-
-        CMutableTransaction mutTx;
-        CTxIn in;
-        in.prevout = outpoint;
-        in.scriptSig = MakeP2AHScriptSig(preimage);
-        in.scriptSig << std::vector<unsigned char>(redeem.begin(), redeem.end());
-        mutTx.vin.push_back(in);
-        mutTx.vout.push_back(CTxOut(50 * COIN, MakeKeyScript()));
-
-        std::string strError;
-        CValidationState state;
-        std::vector<std::pair<std::string, uint256>> reissue;
-        BOOST_CHECK(!Consensus::CheckTxAssets(CTransaction(mutTx), state, coins, nullptr, false, reissue, false, true,
-                                              nullptr, 0, nullptr, nullptr, true));
-        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(mutTx), coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-insufficient-owner-movement");
-
-        CScript ownerScript = MakeKeyScript();
-        CAssetTransfer ownerTransfer("ALPHA!", OWNER_ASSET_AMOUNT);
-        ownerTransfer.ConstructTransaction(ownerScript);
-        COutPoint ownerOutpoint = AddCoin(coins, ownerScript, 0, 13);
-        CTxIn ownerIn;
-        ownerIn.prevout = ownerOutpoint;
-        mutTx.vin.push_back(ownerIn);
-        CScript ownerOut = MakeKeyScript();
-        ownerTransfer.ConstructTransaction(ownerOut);
-        mutTx.vout.push_back(CTxOut(0, ownerOut));
-        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(mutTx), coins, strError), strError);
-    }
-
-    BOOST_AUTO_TEST_CASE(preactivation_coin_keeps_hashlock_test)
-    {
-        SelectParams(CBaseChainParams::MAIN);
-        LOCK(cs_main);
-        CBlockIndex* saved = chainActive.Tip();
-        CBlockIndex* b0 = new CBlockIndex();
-        b0->nHeight = 0;
-        b0->nTime = 0;
-        b0->nVersion = 4;
-        b0->phashBlock = new uint256(uint256S("0606060606060606060606060606060606060606060606060606060606060606"));
-        b0->BuildSkip();
-        CBlockIndex* b1 = new CBlockIndex();
-        b1->nHeight = 1;
-        b1->nTime = 0;
-        b1->nVersion = 4;
-        b1->pprev = b0;
-        b1->phashBlock = new uint256(uint256S("0707070707070707070707070707070707070707070707070707070707070707"));
-        b1->BuildSkip();
-        chainActive.SetTip(b1);
-
-        CAssetAuthPreimage preimage = MakePreimage(1, {"UNIT!"});
-        CScript p2ahScript = MakeP2AHScript(preimage);
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-        COutPoint outpoint(uint256S("0808080808080808080808080808080808080808080808080808080808080808"), 0);
-        coins.AddCoin(outpoint, Coin(CTxOut(1 * COIN, p2ahScript), 1, false), true);
-
-        CMutableTransaction mutTx;
-        CTxIn in;
-        in.prevout = outpoint;
-        in.scriptSig = MakeP2AHScriptSig(preimage);
-        mutTx.vin.push_back(in);
-        mutTx.vout.push_back(CTxOut(1 * COIN, MakeKeyScript()));
-        std::string strError;
-        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(mutTx), coins, strError),
-                            "output created before activation keeps the hashlock: " + strError);
-
-        COutPoint memOut(uint256S("0909090909090909090909090909090909090909090909090909090909090909"), 0);
-        coins.AddCoin(memOut, Coin(CTxOut(1 * COIN, p2ahScript), MEMPOOL_HEIGHT, false), true);
-        CMutableTransaction memTx;
-        CTxIn memIn;
-        memIn.prevout = memOut;
-        memIn.scriptSig = MakeP2AHScriptSig(preimage);
-        memTx.vin.push_back(memIn);
-        memTx.vout.push_back(CTxOut(1 * COIN, MakeKeyScript()));
-        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(memTx), coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-insufficient-owner-movement");
-
-        chainActive.SetTip(saved);
-    }
-
-    BOOST_AUTO_TEST_CASE(authorizer_requires_asset_marker_after_checksig_test)
-    {
-        SelectParams(CBaseChainParams::MAIN);
-        CScript ownerScript = MakeKeyScript();
-        CAssetTransfer ownerTransfer("ALPHA!", OWNER_ASSET_AMOUNT);
-        ownerTransfer.ConstructTransaction(ownerScript);
-        BOOST_CHECK(ownerScript.IsAssetAuthAuthorizerScript());
-
-        // The byte after CHECKSIG has to be the asset marker. Anything else
-        // is not an authorization root, even when the first 25 bytes are P2PKH.
-        CScript shifted = ownerScript;
-        shifted[25] = OP_TRUE;
-        BOOST_CHECK(!shifted.IsAssetAuthAuthorizerScript());
-    }
-
-    BOOST_AUTO_TEST_CASE(p2sh_wrapped_assetauth_extra_push_requires_owner_test)
-    {
-        SelectParams(CBaseChainParams::MAIN);
-        CAssetAuthPreimage preimage = MakePreimage(1, {"ALPHA!"});
-        CScript redeem = MakeP2AHScript(preimage);
-        CScript p2sh = GetScriptForDestination(CScriptID(redeem));
-        CCoinsView view;
-        CCoinsViewCache coins(&view);
-        uint256 hash = uint256S("0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a");
-        COutPoint outpoint(hash, 0);
-        coins.AddCoin(outpoint, Coin(CTxOut(50 * COIN, p2sh), MEMPOOL_HEIGHT, false), true);
-
-        CMutableTransaction mutTx;
-        CTxIn in;
-        in.prevout = outpoint;
-        in.scriptSig << std::vector<unsigned char>(1, 0x11);
-        in.scriptSig += MakeP2AHScriptSig(preimage);
-        in.scriptSig << std::vector<unsigned char>(redeem.begin(), redeem.end());
-        mutTx.vin.push_back(in);
-        mutTx.vout.push_back(CTxOut(50 * COIN, MakeKeyScript()));
-
-        std::string strError;
-        BOOST_CHECK(!CheckTxAssetAuthInputs(CTransaction(mutTx), coins, strError));
-        BOOST_CHECK_EQUAL(strError, "bad-txns-assetauth-insufficient-owner-movement");
-
-        CScript ownerScript = MakeKeyScript();
-        CAssetTransfer ownerTransfer("ALPHA!", OWNER_ASSET_AMOUNT);
-        ownerTransfer.ConstructTransaction(ownerScript);
-        BOOST_CHECK(ownerScript.IsAssetAuthAuthorizerScript());
-        COutPoint ownerOutpoint = AddCoin(coins, ownerScript, 0, 17);
-        CTxIn ownerIn;
-        ownerIn.prevout = ownerOutpoint;
-        mutTx.vin.push_back(ownerIn);
-        CScript ownerOut = MakeKeyScript();
-        ownerTransfer.ConstructTransaction(ownerOut);
-        mutTx.vout.push_back(CTxOut(0, ownerOut));
-        BOOST_CHECK_MESSAGE(CheckTxAssetAuthInputs(CTransaction(mutTx), coins, strError), strError);
     }
 
 BOOST_AUTO_TEST_SUITE_END()

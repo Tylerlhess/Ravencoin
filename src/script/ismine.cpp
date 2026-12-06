@@ -28,10 +28,18 @@ typedef std::vector<unsigned char> valtype;
  */
 static bool IsWatchedAssetAuthOutput(const CKeyStore& keystore, const CScript& scriptPubKey, const valtype& hashBytes)
 {
-    if (!scriptPubKey.IsAssetAuthScript())
+    // Native witness-v4 P2AH (32-byte commitment) or an asset held by a P2AH
+    // (commitment in the trailing program slot).
+    uint256 authHash;
+    if (scriptPubKey.IsPayToAssetAuthHash()) {
+        if (hashBytes.size() != 32)
+            return false;
+        authHash = uint256(hashBytes);
+    } else if (!AssetAuthHashFromScript(scriptPubKey, authHash)) {
         return false;
+    }
     std::vector<unsigned char> vchPreimage;
-    return keystore.GetAssetAuthPreimage(uint160(hashBytes), vchPreimage);
+    return keystore.GetAssetAuthPreimage(authHash, vchPreimage);
 }
 
 unsigned int HaveKeys(const std::vector<valtype>& pubkeys, const CKeyStore& keystore)

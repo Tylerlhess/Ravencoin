@@ -693,7 +693,7 @@ public:
     bool IsAssetAuthScript() const;
     /** P2PKH prefix with OP_RVN_ASSET at index 25. The spend executes
      *  OP_CHECKSIG, and GetOp treats every later byte as data. */
-    bool IsAssetAuthAuthorizerScript() const;
+    bool IsP2AHHeldAssetScript() const;
     /** RVN END */
 
     /** Used for obsolete pay-to-pubkey addresses indexing. */

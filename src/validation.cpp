@@ -574,6 +574,11 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
     if (pqAssetActivationHeight < 0 && HasPQOnlyAssetOutput(tx))
         return state.DoS(0, false, REJECT_NONSTANDARD, "premature-pq-asset", true);
 
+    // RIP-25: P2AH (native witness v4 and P2AH-held assets) requires both the
+    // P2AH deployment and the PQ asset rules.
+    if ((pqAssetActivationHeight < 0 || !AreAssetAuthDeployed()) && HasAssetAuthOutput(tx))
+        return state.DoS(0, false, REJECT_NONSTANDARD, "premature-assetauth", true);
+
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
     if (fRequireStandard && !IsStandardTx(tx, reason, witnessEnabled))
@@ -687,7 +692,7 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         if (!Consensus::CheckTxInputs(tx, state, view, GetSpendHeight(view), nFees)) {
             return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
         }
-        if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight))
+        if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight, nullptr, AreAssetAuthDeployed()))
             return false;
 
         /** RVN START */
@@ -920,6 +925,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
         if (pqEnabled)
             scriptVerifyFlags |= SCRIPT_VERIFY_PQ_HYBRID;
+        if (pqAssetActivationHeight >= 0 && AreAssetAuthDeployed())
+            scriptVerifyFlags |= SCRIPT_VERIFY_ASSETAUTH_V4;
         if (!chainparams.RequireStandard()) {
             scriptVerifyFlags = gArgs.GetArg("-promiscuousmempoolflags", scriptVerifyFlags);
         }
@@ -1714,7 +1721,7 @@ bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsVi
                     std::vector<unsigned char> witnessProgram;
                     const bool fNativeWitnessV2 =
                         coin.out.scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
-                        witnessVersion == 2;
+                        witnessVersion >= 2 && witnessVersion <= 4;
                     if (!fNativeWitnessV2 && !coin.out.scriptPubKey.IsPayToScriptHash()) {
                         continue;
                     }
@@ -2070,7 +2077,7 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                         std::string assetName;
                         CAmount assetAmount;
                         uint160 hashBytes;
-                        const int indexType = out.scriptPubKey.IsAssetAuthScript() ? 3 : 1;
+                        const int indexType = 1;
 
                         if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
 //                            std::cout << "ConnectBlock(): pushing assets onto addressIndex: " << "1" << ", " << hashBytes.GetHex() << ", " << assetName << ", " << pindex->nHeight
@@ -2419,7 +2426,7 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                             std::string assetName;
                             CAmount assetAmount;
                             uint160 hashBytes;
-                            const int indexType = prevout.scriptPubKey.IsAssetAuthScript() ? 3 : 1;
+                            const int indexType = 1;
 
                             if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
 //                                std::cout << "ConnectBlock(): pushing assets onto addressIndex: " << "1" << ", " << hashBytes.GetHex() << ", " << assetName << ", " << pindex->nHeight
@@ -2825,6 +2832,12 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
         flags |= SCRIPT_VERIFY_PQ_HYBRID;
     }
 
+    // RIP-25: native witness-v4 P2AH needs both P2AH and the PQ asset rules.
+    if (AreAssetAuthDeployedAt(pindex->pprev) &&
+        GetPQAssetActivationHeightLocked(pindex->pprev, consensusparams) >= 0) {
+        flags |= SCRIPT_VERIFY_ASSETAUTH_V4;
+    }
+
     return flags;
 }
 
@@ -3117,7 +3130,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
 
         bool hasProtectedAssetInput = false;
         if (tx.IsCoinBase() &&
-            !Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight)) {
+            !Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight, nullptr, assetContext.fAssetAuthDeployed)) {
             state.SetFailedTransaction(txhash);
             return false;
         }
@@ -3130,7 +3143,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
                 return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             }
             if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight,
-                                            &hasProtectedAssetInput)) {
+                                            &hasProtectedAssetInput, assetContext.fAssetAuthDeployed)) {
                 state.SetFailedTransaction(txhash);
                 return false;
             }
@@ -3209,11 +3222,11 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
                             addressType = 0;
 
                             if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
-                                addressType = prevout.scriptPubKey.IsAssetAuthScript() ? 3 : 1;
+                                addressType = 1;
                                 isAsset = true;
-                            } else if (prevout.scriptPubKey.IsAssetAuthScript()) {
-                                // Direct P2AH spend: index under the P2AH identity
-                                hashBytes = uint160(std::vector<unsigned char>(prevout.scriptPubKey.begin()+3, prevout.scriptPubKey.begin()+23));
+                            } else if (prevout.scriptPubKey.IsPayToAssetAuthHash()) {
+                                // Direct P2AH spend: index under Hash160 of the 32-byte P2AH program
+                                hashBytes = AssetAuthIndexHash(prevout.scriptPubKey);
                                 addressType = 3;
                             }
                         }
@@ -3313,7 +3326,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
                         std::string assetName;
                         CAmount assetAmount;
                         uint160 hashBytes;
-                        const int indexType = out.scriptPubKey.IsAssetAuthScript() ? 3 : 1;
+                        const int indexType = 1;
 
                         if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
 //                            std::cout << "ConnectBlock(): pushing assets onto addressIndex: " << "1" << ", " << hashBytes.GetHex() << ", " << assetName << ", " << pindex->nHeight

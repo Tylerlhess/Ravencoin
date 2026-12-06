@@ -1023,7 +1023,9 @@ bool CWallet::AddAssetAuthPreimage(const std::vector<unsigned char>& vchPreimage
 {
     if (!CCryptoKeyStore::AddAssetAuthPreimage(vchPreimage))
         return false;
-    return CWalletDB(*dbw).WriteAssetAuthPreimage(Hash160(vchPreimage), vchPreimage);
+    uint256 hash;
+    CSHA256().Write(vchPreimage.data(), vchPreimage.size()).Finalize(hash.begin());
+    return CWalletDB(*dbw).WriteAssetAuthPreimage(hash, vchPreimage);
 }
 
 bool CWallet::LoadAssetAuthPreimage(const std::vector<unsigned char>& vchPreimage)

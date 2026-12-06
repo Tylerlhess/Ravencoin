@@ -29,12 +29,13 @@ public:
 };
 
 /** RVN START */
-/** A reference to a P2AH asset authorization set: the Hash160 of the serialized CAssetAuthPreimage */
-class CAssetAuthID : public uint160
+/** A reference to a P2AH asset authorization set: the SHA256 of the serialized
+ *  CAssetAuthPreimage, committed by the native witness-v4 output OP_4 <32>. */
+class CAssetAuthID : public uint256
 {
 public:
-    CAssetAuthID() : uint160() {}
-    CAssetAuthID(const uint160& in) : uint160(in) {}
+    CAssetAuthID() : uint256() {}
+    CAssetAuthID(const uint256& in) : uint256(in) {}
 };
 /** RVN END */
 
@@ -202,6 +203,15 @@ enum class NullAssetDataDestType : uint8_t {
 
 static const size_t NULL_ASSET_DATA_PAYLOAD_OFFSET_LEGACY = 23;
 static const size_t NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED = 24;
+/** Typed push33 form carrying a 32-byte P2AH identity */
+static const size_t NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED32 = 36;
+
+/** Address and spent index key for a native P2AH output: Hash160 of its 32-byte program.
+ *  The index key is a lookup handle only; authorization always uses the full 32 bytes. */
+uint160 AssetAuthIndexHash(const CScript& p2ahScript);
+/** Render a P2AH address-index key. The 32-byte address cannot be recovered
+ *  from the 20-byte index key, so it is shown as a labelled lookup handle. */
+std::string AssetAuthIndexLabel(const uint160& indexHash);
 
 /** True when script uses the typed (push-21) null-asset-data address format. */
 bool NullAssetDataScriptUsesTypedDestination(const CScript& scriptPubKey);

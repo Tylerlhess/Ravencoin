@@ -225,7 +225,7 @@ public:
 
     bool operator()(const CKeyID& id) const { return addr->Set(id); }
     bool operator()(const CScriptID& id) const { return addr->Set(id); }
-    bool operator()(const CAssetAuthID& id) const { return addr->Set(id); }
+    bool operator()(const CAssetAuthID& id) const { return false; } // P2AH uses bech32m (witness v4)
     bool operator()(const CNoDestination& no) const { return false; }
     bool operator()(const WitnessV2PQDestination&) const { return false; } // PQ uses bech32m, not base58
     bool operator()(const WitnessV3PQScriptDestination&) const { return false; } // bech32m as well
@@ -247,8 +247,8 @@ bool CRavenAddress::Set(const CScriptID& id)
 
 bool CRavenAddress::Set(const CAssetAuthID& id)
 {
-    SetData(GetParams().Base58Prefix(CChainParams::ASSET_AUTH_ADDRESS), &id, 20);
-    return true;
+    // P2AH addresses are bech32m witness-v4 (32 bytes); base58 cannot carry them
+    return false;
 }
 
 bool CRavenAddress::Set(const CTxDestination& dest)
@@ -265,8 +265,7 @@ bool CRavenAddress::IsValid(const CChainParams& params) const
 {
     bool fCorrectSize = vchData.size() == 20;
     bool fKnownVersion = vchVersion == params.Base58Prefix(CChainParams::PUBKEY_ADDRESS) ||
-                         vchVersion == params.Base58Prefix(CChainParams::SCRIPT_ADDRESS) ||
-                         vchVersion == params.Base58Prefix(CChainParams::ASSET_AUTH_ADDRESS);
+                         vchVersion == params.Base58Prefix(CChainParams::SCRIPT_ADDRESS);
     return fCorrectSize && fKnownVersion;
 }
 
@@ -280,8 +279,6 @@ CTxDestination CRavenAddress::Get() const
         return CKeyID(id);
     else if (vchVersion == GetParams().Base58Prefix(CChainParams::SCRIPT_ADDRESS))
         return CScriptID(id);
-    else if (vchVersion == GetParams().Base58Prefix(CChainParams::ASSET_AUTH_ADDRESS))
-        return CAssetAuthID(id);
     else
         return CNoDestination();
 }
@@ -297,10 +294,6 @@ bool CRavenAddress::GetIndexKey(uint160& hashBytes, int& type) const
     } else if (vchVersion == GetParams().Base58Prefix(CChainParams::SCRIPT_ADDRESS)) {
         memcpy(&hashBytes, &vchData[0], 20);
         type = 2;
-        return true;
-    } else if (vchVersion == GetParams().Base58Prefix(CChainParams::ASSET_AUTH_ADDRESS)) {
-        memcpy(&hashBytes, &vchData[0], 20);
-        type = 3;
         return true;
     }
 
@@ -379,6 +372,14 @@ std::string EncodeDestination(const CTxDestination& dest)
         ConvertBits<8, 5, true>(data5, data8);
         return bech32::Encode(bech32::BECH32M, GetParams().Bech32PQHrp(), data5);
     }
+    // RIP-25 P2AH: bech32m with witness version 4
+    if (const CAssetAuthID* authDest = boost::get<CAssetAuthID>(&dest)) {
+        std::vector<uint8_t> data8(authDest->begin(), authDest->end());
+        std::vector<uint8_t> data5;
+        data5.push_back(4); // witness version 4
+        ConvertBits<8, 5, true>(data5, data8);
+        return bech32::Encode(bech32::BECH32M, GetParams().Bech32PQHrp(), data5);
+    }
     // RIP-25 witness v3 PQ script hash: bech32m with witness version 3
     if (const WitnessV3PQScriptDestination* scriptDest = boost::get<WitnessV3PQScriptDestination>(&dest)) {
         std::vector<uint8_t> data8(scriptDest->scriptHash.begin(), scriptDest->scriptHash.end());
@@ -401,7 +402,7 @@ CTxDestination DecodeDestination(const std::string& str)
         // Check HRP matches current network
         if (bech.hrp == GetParams().Bech32PQHrp()) {
             int version = bech.data[0]; // witness version
-            if (version == 2 || version == 3) {
+            if (version == 2 || version == 3 || version == 4) {
                 std::vector<uint8_t> data5(bech.data.begin() + 1, bech.data.end());
                 std::vector<uint8_t> data8;
                 if (ConvertBits<5, 8, false>(data8, data5) && data8.size() == 32) {
@@ -409,7 +410,9 @@ CTxDestination DecodeDestination(const std::string& str)
                     memcpy(wp.begin(), data8.data(), 32);
                     if (version == 2)
                         return WitnessV2PQDestination(wp);
-                    return WitnessV3PQScriptDestination(wp);
+                    if (version == 3)
+                        return WitnessV3PQScriptDestination(wp);
+                    return CAssetAuthID(wp);
                 }
             }
         }
@@ -463,7 +466,7 @@ bool IsValidDestinationString(const std::string& str, const CChainParams& params
     // Check bech32m first
     bech32::DecodeResult bech = bech32::Decode(str);
     if (bech.encoding == bech32::BECH32M && !bech.data.empty()) {
-        if (bech.hrp == params.Bech32PQHrp() && (bech.data[0] == 2 || bech.data[0] == 3)) {
+        if (bech.hrp == params.Bech32PQHrp() && bech.data[0] >= 2 && bech.data[0] <= 4) {
             std::vector<uint8_t> data5(bech.data.begin() + 1, bech.data.end());
             std::vector<uint8_t> data8;
             return ConvertBits<5, 8, false>(data8, data5) && data8.size() == 32;

@@ -288,9 +288,11 @@ bool CWalletDB::WriteCScript(const uint160& hash, const CScript& redeemScript)
     return WriteIC(std::make_pair(std::string("cscript"), hash), redeemScript, false);
 }
 
-bool CWalletDB::WriteAssetAuthPreimage(const uint160& hash, const std::vector<unsigned char>& vchPreimage)
+bool CWalletDB::WriteAssetAuthPreimage(const uint256& hash, const std::vector<unsigned char>& vchPreimage)
 {
-    return WriteIC(std::make_pair(std::string("assetauthpre"), hash), vchPreimage, false);
+    // RIP-25: keyed by SHA256(preimage). Older "assetauthpre" records (Hash160
+    // keys) still load; the keystore re-keys every preimage by SHA256.
+    return WriteIC(std::make_pair(std::string("assetauthpre2"), hash), vchPreimage, false);
 }
 
 bool CWalletDB::WriteWatchOnly(const CScript &dest, const CKeyMetadata& keyMeta)
@@ -790,10 +792,15 @@ bool ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
                 return false;
             }
         }
-        else if (strType == "assetauthpre")
+        else if (strType == "assetauthpre" || strType == "assetauthpre2")
         {
-            uint160 hash;
-            ssKey >> hash;
+            if (strType == "assetauthpre") {
+                uint160 legacyHash;
+                ssKey >> legacyHash;
+            } else {
+                uint256 hash;
+                ssKey >> hash;
+            }
             std::vector<unsigned char> vchPreimage;
             ssValue >> vchPreimage;
             if (!pwallet->LoadAssetAuthPreimage(vchPreimage))

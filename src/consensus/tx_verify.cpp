@@ -685,35 +685,41 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
 
 bool Consensus::CheckTxPQAssets(const CTransaction& tx, CValidationState& state,
                                 const CCoinsViewCache& inputs, int activationHeight,
-                                bool* pHasProtectedInput)
+                                bool* pHasProtectedInput, bool fAssetAuthActive)
 {
     if (pHasProtectedInput)
         *pHasProtectedInput = false;
     if (activationHeight < 0)
         return true;
 
+    // Every new asset output must be in protected PQ form, held at a PQ key
+    // (version 2), a PQ script (version 3) or, once P2AH is active, a P2AH
+    // (version 4). The parser recognizes historical P2PKH tags too (version 0);
+    // those are not allowed for new outputs.
     for (const CTxOut& output : tx.vout) {
         if (!output.scriptPubKey.IsAssetScript(false))
             continue;
         uint256 program;
-        // The parser recognizes historical P2PKH tags too. New outputs must
-        // use the OP_1 prefix whose spend does not require a classical key.
-        if (!GetPQAssetProgram(output.scriptPubKey, program) ||
-            output.scriptPubKey[0] != OP_1)
+        int nVersion = 0;
+        if (!GetPQAssetProgramVersion(output.scriptPubKey, program, nVersion) ||
+            output.scriptPubKey[0] != OP_1 || nVersion < 2 || (nVersion == 4 && !fAssetAuthActive))
             return state.DoS(100, false, REJECT_INVALID, "bad-pq-asset-output");
     }
 
     // Mineable schedules (RVNM issue, RVNE extension) take their fund address
     // from the 25-byte prefix of the schedule output, and fund claims must be
-    // PQ-only outputs to that same address. Only a PQ-only prefix
-    // (OP_1 OP_1 <assetID> OP_DROP OP_DROP) can ever match, so require it:
-    // a classical or P2AH fund address would make the fund share unclaimable.
+    // protected outputs whose 20-byte holder ID matches it. Only a protected
+    // prefix (OP_1 OP_1 / OP_1 OP_3 / OP_1 OP_4 <id> OP_DROP OP_DROP) can ever
+    // match, so require one: a classical fund address would make the fund
+    // share unclaimable.
     for (const CTxOut& output : tx.vout) {
         const CScript& script = output.scriptPubKey;
         if (!IsScriptIssueMineableAsset(script) && !IsScriptReissueMineableAsset(script))
             continue;
-        if (script.size() < 25 || script[0] != OP_1 || script[1] != OP_1 || script[2] != 20 ||
-            script[23] != OP_DROP || script[24] != OP_DROP)
+        const bool fProtectedPrefix = script.size() >= 25 && script[0] == OP_1 &&
+            (script[1] == OP_1 || script[1] == OP_3 || (script[1] == OP_4 && fAssetAuthActive)) &&
+            script[2] == 20 && script[23] == OP_DROP && script[24] == OP_DROP;
+        if (!fProtectedPrefix)
             return state.DoS(100, false, REJECT_INVALID, "bad-pq-mineable-fund-destination");
     }
 
@@ -722,37 +728,50 @@ bool Consensus::CheckTxPQAssets(const CTransaction& tx, CValidationState& state,
     if (!inputs.HaveInputs(tx))
         return state.DoS(100, false, REJECT_INVALID, "bad-txns-inputs-missingorspent");
 
-    std::set<uint256> requiredPrograms;
-    std::set<uint256> anchorPrograms;
+    // Protected asset inputs held at a PQ key or PQ script need an anchor: a
+    // spent native witness input of the same version and program, whose
+    // signature or script execution authorizes the move. P2AH-held inputs
+    // carry their preimage in the scriptSig instead; CheckTxAssetAuthInputs
+    // checks it and the owner movement it requires.
+    std::set<std::pair<int, uint256>> requiredPrograms;
+    std::set<std::pair<int, uint256>> anchorPrograms;
+    bool fHasP2AHHeldInput = false;
     for (const CTxIn& input : tx.vin) {
         const Coin& coin = inputs.AccessCoin(input.prevout);
         int witnessVersion = -1;
         std::vector<unsigned char> witnessProgram;
         if (coin.out.scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
-            witnessVersion == 2 && witnessProgram.size() == 32) {
+            (witnessVersion == 2 || witnessVersion == 3) && witnessProgram.size() == 32) {
             uint256 program;
             std::copy(witnessProgram.begin(), witnessProgram.end(), program.begin());
-            anchorPrograms.insert(program);
+            anchorPrograms.insert(std::make_pair(witnessVersion, program));
         }
 
         if (coin.nHeight < static_cast<uint32_t>(activationHeight) ||
             !coin.IsAsset())
             continue;
         uint256 program;
-        if (!GetPQAssetProgram(coin.out.scriptPubKey, program) ||
-            coin.out.scriptPubKey[0] != OP_1)
+        int nVersion = 0;
+        if (!GetPQAssetProgramVersion(coin.out.scriptPubKey, program, nVersion) ||
+            coin.out.scriptPubKey[0] != OP_1 || nVersion < 2)
             return state.DoS(100, false, REJECT_INVALID, "bad-pq-asset-prevout");
+        if (nVersion == 4) {
+            if (!fAssetAuthActive)
+                return state.DoS(100, false, REJECT_INVALID, "bad-pq-asset-prevout");
+            fHasP2AHHeldInput = true;
+            continue;
+        }
         if (!input.scriptSig.empty())
             return state.DoS(100, false, REJECT_INVALID, "bad-pq-asset-scriptsig");
-        requiredPrograms.insert(program);
+        requiredPrograms.insert(std::make_pair(nVersion, program));
     }
 
-    for (const uint256& program : requiredPrograms) {
-        if (anchorPrograms.count(program) == 0)
+    for (const auto& required : requiredPrograms) {
+        if (anchorPrograms.count(required) == 0)
             return state.DoS(100, false, REJECT_INVALID, "bad-pq-asset-anchor");
     }
     if (pHasProtectedInput)
-        *pHasProtectedInput = !requiredPrograms.empty();
+        *pHasProtectedInput = !requiredPrograms.empty() || fHasP2AHHeldInput;
     return true;
 }
 
@@ -854,7 +873,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
         bool fHasAssetAuthInput = false;
         for (unsigned int i = 0; i < tx.vin.size(); ++i) {
             const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
-            if (coin.out.scriptPubKey.IsAssetAuthScript()) {
+            if (coin.out.scriptPubKey.IsPayToAssetAuthHash() || coin.out.scriptPubKey.IsP2AHHeldAssetScript()) {
                 fHasAssetAuthInput = true;
                 break;
             }

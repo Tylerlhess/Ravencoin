@@ -902,7 +902,9 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     std::vector<unsigned char> vchPreimage;
     if (request.params.size() > 2 && !request.params[2].isNull() && !request.params[2].get_str().empty()) {
         vchPreimage = ParseHexV(request.params[2], "preimage");
-        if (Hash160(vchPreimage) != *assetAuthID)
+        uint256 preimageHash;
+        CSHA256().Write(vchPreimage.data(), vchPreimage.size()).Finalize(preimageHash.begin());
+        if (preimageHash != *assetAuthID)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Provided preimage does not hash to the P2AH address");
     } else if (!pwallet->GetAssetAuthPreimage(*assetAuthID, vchPreimage)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Preimage not found in wallet. Provide the preimage parameter or use addassetauthaddress first");

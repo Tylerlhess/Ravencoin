@@ -1702,6 +1702,26 @@ static bool VerifyWitnessProgram(const CScriptWitness &witness, int witversion, 
         execVersion = SIGVERSION_WITNESS_V3_PQ;
         nMaxWitnessItemSize = MAX_PQ_WITNESS_ELEMENT_SIZE;
     }
+    else if (witversion == 4 && (flags & SCRIPT_VERIFY_ASSETAUTH_V4))
+    {
+        // RIP-25: witness version 4, pay-to-asset-hash (P2AH).
+        // Program: SHA256(canonical CAssetAuthPreimage), 32 bytes.
+        // Witness stack: exactly [preimage]. This checks the commitment only;
+        // the preimage's strict form and the owner-token movement it demands
+        // are consensus rules enforced by CheckTxAssetAuthInputs.
+        if (program.size() != 32)
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WRONG_LENGTH);
+        if (witness.stack.size() != 1)
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        const std::vector<unsigned char>& preimage = witness.stack[0];
+        if (preimage.empty() || preimage.size() > MAX_SCRIPT_ELEMENT_SIZE)
+            return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
+        uint256 hashPreimage;
+        CSHA256().Write(preimage.data(), preimage.size()).Finalize(hashPreimage.begin());
+        if (memcmp(hashPreimage.begin(), program.data(), 32))
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        return set_success(serror);
+    }
     else if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM)
     {
         return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM);

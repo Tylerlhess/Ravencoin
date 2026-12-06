@@ -716,7 +716,7 @@ bool getAddressFromIndex(const int &type, const uint160 &hash, std::string &addr
         address = CRavenAddress(CKeyID(hash)).ToString();
     } else if (type == 3) {
         /** RVN START */
-        address = CRavenAddress(CAssetAuthID(hash)).ToString();
+        address = AssetAuthIndexLabel(hash);
         /** RVN END */
     } else {
         return false;

@@ -90,6 +90,8 @@ static const unsigned int MAX_STANDARD_PQ_SCRIPT_STACK_ITEMS = 100;
 bool IsPQWitnessV2Program(const CScript& scriptPubKey);
 bool HasPQWitnessV2Output(const CTransaction& tx);
 bool HasPQOnlyAssetOutput(const CTransaction& tx);
+/** RIP-25: native witness-v4 P2AH outputs or P2AH-held asset outputs */
+bool HasAssetAuthOutput(const CTransaction& tx);
 bool SpendsPQWitnessV2Program(const CTxIn& txin, const CScript& prevScriptPubKey);
 
     /**

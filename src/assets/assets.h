@@ -498,7 +498,7 @@ bool AssetAuthPreimageFramingValid(const std::vector<unsigned char>& vchPreimage
 /** Strict (framing + semantic + canonical-form) preimage decoder shared by all ingress paths */
 bool AssetAuthPreimageStrictFromRaw(const std::vector<unsigned char>& vchPreimage, CAssetAuthPreimage& preimage, std::string& strError);
 //! Extract the committed preimage hash from a P2AH scriptPubKey
-bool AssetAuthHashFromScript(const CScript& scriptPubKey, uint160& hashRet);
+bool AssetAuthHashFromScript(const CScript& scriptPubKey, uint256& hashRet);
 
 //! Per-input result details from CheckTxAssetAuthInputs, used by RPC to report why a
 //! P2AH spend is or isn't authorized
@@ -511,18 +511,16 @@ struct CAssetAuthInputInfo {
 
 //! Consensus check for P2AH inputs: every P2AH input being spent must reveal a preimage
 //! matching its committed hash, and at least preimage.nRequired of the committed owner
-//! assets must move through the transaction (be present in inputs, from key-protected
-//! inputs or from already-authorized P2AH inputs). Used by both consensus validation
+//! assets must move through the transaction (be present in inputs, from protected PQ key
+//! or PQ script inputs, or from already-authorized P2AH inputs). Used by both consensus validation
 //! (Consensus::CheckTxAssets) and the verifyassetauth RPC so they can never disagree
 bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& inputs, std::string& strError, std::vector<CAssetAuthInputInfo>* vInfoRet = nullptr,
                             int pqAssetActivationHeight = -1);
 
-//! True when a strict (post-activation) native or P2SH-wrapped P2AH input is spent.
+//! True when a native (witness-v4) P2AH input or a P2AH-held asset input is spent.
 bool AssetAuthSpendNeedsOwnerRules(const CTransaction& tx, const CCoinsViewCache& inputs, bool fAssetAuthDeployed);
-//! True when this coin is a P2PKH owner-token output that may authorize a P2AH spend.
+//! True when this coin is a witness-v3 PQ script output: its signatures must be SIGHASH_ALL in a P2AH spend.
 bool IsAssetAuthAuthorizerCoin(const Coin& coin);
-//! True when scriptSig's last push is a P2AH redeem script committed by this P2SH output.
-bool ScriptSigWrapsAssetAuth(const CScript& scriptPubKey, const CScript& scriptSig);
 
 //! Check to make sure the script contains the burn transaction
 bool CheckIssueBurnTx(const CTxOut& txOut, const AssetType& type, const int numberIssued);
@@ -592,6 +590,8 @@ bool GetAssetData(const CScript& script, CAssetOutputEntry& data, const TxAssetD
 
 // Recognize a canonical 32-byte program tail under either asset prefix.
 bool GetPQAssetProgram(const CScript& script, uint256& program);
+/** Like GetPQAssetProgram, also reporting the protected form: 2 (PQ key), 3 (PQ script), 4 (P2AH), 0 (classical tag). */
+bool GetPQAssetProgramVersion(const CScript& script, uint256& program, int& nVersion);
 bool IsPQOnlyAssetScript(const CScript& script, uint256& program);
 /** Encode an asset destination according to the output's protection at its origin height.
  *  Pass -1 for originHeight when the output is not confirmed on the active chain.
@@ -602,7 +602,7 @@ std::string EncodeContextualAssetDestination(const CScript& script,
 /** Tag a canonical legacy P2PKH asset output for the dependent PQ asset rule. */
 bool BuildPQAssetTaggedScript(const CScript& legacyScript, const uint256& program, CScript& taggedScript);
 /** Replace legacy asset ownership with a PQ-only, anchor-protected prefix. */
-bool BuildPQOnlyAssetScript(const CScript& legacyScript, const uint256& program, CScript& pqOnlyScript);
+bool BuildPQOnlyAssetScript(const CScript& legacyScript, const uint256& program, CScript& pqOnlyScript, int nVersion = 2);
 
 bool GetBestAssetAddressAmount(CAssetsCache& cache, const std::string& assetName, const std::string& address);
 

@@ -96,17 +96,26 @@ static bool SignStep(const BaseSignatureCreator& creator, const CScript& scriptP
     case TX_REISSUE_MINEABLE:
         {
         uint256 program;
-        if (IsPQOnlyAssetScript(scriptPubKey, program)) {
-            CPQKey pqKey;
-            return creator.KeyStore().GetPQKey(program, pqKey) && pqKey.IsValid();
-        }
-        if (scriptPubKey.IsAssetAuthScript()) {
-            std::vector<unsigned char> vchPreimage;
-            if (creator.KeyStore().GetAssetAuthPreimage(uint160(vSolutions[0]), vchPreimage)) {
-                ret.push_back(vchPreimage);
-                return true;
+        int nProtectedVersion = 0;
+        if (scriptPubKey.size() > 0 && scriptPubKey[0] == OP_1 &&
+            GetPQAssetProgramVersion(scriptPubKey, program, nProtectedVersion)) {
+            if (nProtectedVersion == 2) {
+                // Held at a PQ key: empty scriptSig; the matching witness-v2
+                // anchor input carries the ML-DSA signature.
+                CPQKey pqKey;
+                return creator.KeyStore().GetPQKey(program, pqKey) && pqKey.IsValid();
             }
-            return false;
+            if (nProtectedVersion == 4) {
+                // Held by a P2AH: the canonical preimage is the only scriptSig push.
+                std::vector<unsigned char> vchPreimage;
+                if (creator.KeyStore().GetAssetAuthPreimage(program, vchPreimage)) {
+                    ret.push_back(vchPreimage);
+                    return true;
+                }
+                return false;
+            }
+            // Held at a PQ script: empty scriptSig; the witness-v3 anchor runs the script.
+            return creator.KeyStore().HaveWitnessV3Script(program);
         }
         }
         keyID = CKeyID(uint160(vSolutions[0]));
@@ -120,14 +129,10 @@ static bool SignStep(const BaseSignatureCreator& creator, const CScript& scriptP
         }
         return true;
 
-    case TX_ASSET_AUTH: {
-        std::vector<unsigned char> vchPreimage;
-        if (creator.KeyStore().GetAssetAuthPreimage(uint160(vSolutions[0]), vchPreimage)) {
-            ret.push_back(vchPreimage);
-            return true;
-        }
-        return false;
-    }
+    case TX_ASSET_AUTH:
+        // Native witness-v4 P2AH: ProduceSignature places the preimage in the witness.
+        ret.push_back(vSolutions[0]);
+        return true;
     /** RVN END */
     case TX_PUBKEY:
         keyID = CPubKey(vSolutions[0]).GetID();
@@ -275,6 +280,22 @@ bool ProduceSignature(const BaseSignatureCreator& creator, const CScript& fromPu
         result.clear();
     }
 
+    else if (solved && whichType == TX_ASSET_AUTH)
+    {
+        // RIP-25 native witness-v4 P2AH: witness [preimage], empty scriptSig.
+        uint256 authHash;
+        if (result.size() == 1 && result[0].size() == 32)
+            memcpy(authHash.begin(), result[0].data(), 32);
+        std::vector<unsigned char> vchPreimage;
+        if (creator.KeyStore().GetAssetAuthPreimage(authHash, vchPreimage)) {
+            sigdata.scriptWitness.stack.clear();
+            sigdata.scriptWitness.stack.push_back(vchPreimage);
+        } else {
+            solved = false;
+        }
+        result.clear();
+    }
+
     if (P2SH) {
         result.push_back(std::vector<unsigned char>(subscript.begin(), subscript.end()));
     }
@@ -284,6 +305,7 @@ bool ProduceSignature(const BaseSignatureCreator& creator, const CScript& fromPu
     // witness-v2 rules even though activation is applied contextually elsewhere.
     unsigned int verifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
     if (whichType == TX_WITNESS_V2_PQ_KEYHASH) verifyFlags |= SCRIPT_VERIFY_PQ_HYBRID;
+    if (whichType == TX_ASSET_AUTH) verifyFlags |= SCRIPT_VERIFY_ASSETAUTH_V4;
     return solved && VerifyScript(sigdata.scriptSig, fromPubKey, &sigdata.scriptWitness, verifyFlags, creator.Checker());
 }
 

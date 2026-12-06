@@ -108,8 +108,10 @@ BOOST_FIXTURE_TEST_SUITE(null_asset_data_tests, BasicTestingSetup)
         CNullAssetTxData nullData("#TAGTEST", (int)QualifierType::ADD_QUALIFIER);
         nullData.ConstructTransaction(nullDataScript);
 
+        // RIP-25 P2AH identities are 32 bytes: typed push33 (type || hash256)
         BOOST_CHECK(NullAssetDataScriptUsesTypedDestination(nullDataScript));
-        BOOST_CHECK_EQUAL(NullAssetTxDataPayloadOffset(nullDataScript), NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED);
+        BOOST_CHECK_EQUAL(nullDataScript[1], 0x21);
+        BOOST_CHECK_EQUAL(NullAssetTxDataPayloadOffset(nullDataScript), NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED32);
 
         CNullAssetTxData fetchedData;
         std::string fetchedAddress;

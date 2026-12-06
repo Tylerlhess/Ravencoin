@@ -352,9 +352,9 @@ public:
     }
 
     bool IsValid(std::string& strError) const;
-    /** Hash160 of the serialization of this preimage. Only call on valid preimages */
-    uint160 GetHash() const;
-    /** Construct the 25 byte P2AH base scriptPubKey that commits to this preimage */
+    /** SHA256 of the serialization of this preimage (RIP-25 P2AH commitment). Only call on valid preimages */
+    uint256 GetHash() const;
+    /** Construct the native witness-v4 P2AH scriptPubKey OP_4 <hash> that commits to this preimage */
     void ConstructTransaction(CScript& script) const;
 };
 

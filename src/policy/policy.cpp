@@ -87,11 +87,23 @@ bool HasPQWitnessV2Output(const CTransaction& tx)
 
 bool HasPQOnlyAssetOutput(const CTransaction& tx)
 {
+    // Any protected asset form: held at a PQ key (OP_1 OP_1), a PQ script
+    // (OP_1 OP_3) or a P2AH (OP_1 OP_4).
     for (const CTxOut& txout : tx.vout) {
         const CScript& script = txout.scriptPubKey;
-        if (script.size() > 25 && script[0] == OP_1 && script[1] == OP_1 &&
+        if (script.size() > 25 && script[0] == OP_1 &&
+            (script[1] == OP_1 || script[1] == OP_3 || script[1] == OP_4) &&
             script[2] == 20 && script[23] == OP_DROP &&
             script[24] == OP_DROP && script[25] == OP_RVN_ASSET)
+            return true;
+    }
+    return false;
+}
+
+bool HasAssetAuthOutput(const CTransaction& tx)
+{
+    for (const CTxOut& txout : tx.vout) {
+        if (txout.scriptPubKey.IsPayToAssetAuthHash() || txout.scriptPubKey.IsP2AHHeldAssetScript())
             return true;
     }
     return false;

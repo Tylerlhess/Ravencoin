@@ -113,6 +113,11 @@ BOOST_FIXTURE_TEST_SUITE(base58_tests, BasicTestingSetup)
         {
             return (exp_addrType == "witness_v3_pq_scripthash");
         }
+
+        bool operator()(const CAssetAuthID &dest) const
+        {
+            return (exp_addrType == "assetauth");
+        }
     };
 
     // Visitor to check address payload
@@ -147,6 +152,11 @@ BOOST_FIXTURE_TEST_SUITE(base58_tests, BasicTestingSetup)
         }
 
         bool operator()(const WitnessV3PQScriptDestination &dest) const
+        {
+            return false;
+        }
+
+        bool operator()(const CAssetAuthID &dest) const
         {
             return false;
         }

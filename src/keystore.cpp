@@ -5,6 +5,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "keystore.h"
+#include "crypto/sha256.h"
 
 #include <assets/assets.h>
 
@@ -84,17 +85,46 @@ bool CBasicKeyStore::AddAssetAuthPreimage(const std::vector<unsigned char>& vchP
         return error("CBasicKeyStore::AddAssetAuthPreimage(): %s", strStrictError.c_str());
 
     LOCK(cs_KeyStore);
-    mapAssetAuthPreimages[Hash160(vchPreimage)] = vchPreimage;
+    uint256 hash;
+    CSHA256().Write(vchPreimage.data(), vchPreimage.size()).Finalize(hash.begin());
+    mapAssetAuthPreimages[hash] = vchPreimage;
     return true;
 }
 
-bool CBasicKeyStore::HaveAssetAuthPreimage(const uint160& hash) const
+bool CBasicKeyStore::AddWitnessV3Script(const CScript& witnessScript)
+{
+    if (witnessScript.empty() || witnessScript.size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
+        return error("CBasicKeyStore::AddWitnessV3Script(): witness scripts must be 1 to %i bytes", MAX_PQ_WITNESS_SCRIPT_SIZE);
+    uint256 hash;
+    CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(hash.begin());
+    LOCK(cs_KeyStore);
+    mapWitnessV3Scripts[hash] = witnessScript;
+    return true;
+}
+
+bool CBasicKeyStore::HaveWitnessV3Script(const uint256& scriptHash) const
+{
+    LOCK(cs_KeyStore);
+    return mapWitnessV3Scripts.count(scriptHash) > 0;
+}
+
+bool CBasicKeyStore::GetWitnessV3Script(const uint256& scriptHash, CScript& witnessScriptOut) const
+{
+    LOCK(cs_KeyStore);
+    auto it = mapWitnessV3Scripts.find(scriptHash);
+    if (it == mapWitnessV3Scripts.end())
+        return false;
+    witnessScriptOut = it->second;
+    return true;
+}
+
+bool CBasicKeyStore::HaveAssetAuthPreimage(const uint256& hash) const
 {
     LOCK(cs_KeyStore);
     return mapAssetAuthPreimages.count(hash) > 0;
 }
 
-bool CBasicKeyStore::GetAssetAuthPreimage(const uint160& hash, std::vector<unsigned char>& vchPreimageOut) const
+bool CBasicKeyStore::GetAssetAuthPreimage(const uint256& hash, std::vector<unsigned char>& vchPreimageOut) const
 {
     LOCK(cs_KeyStore);
     AssetAuthPreimageMap::const_iterator mi = mapAssetAuthPreimages.find(hash);

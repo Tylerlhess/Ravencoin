@@ -67,7 +67,7 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry, 
                         in.pushKV("address", CRavenAddress(CScriptID(spentInfo.addressHash)).ToString());
                     } else if (spentInfo.addressType == 3) {
                         /** RVN START */
-                        in.pushKV("address", CRavenAddress(CAssetAuthID(spentInfo.addressHash)).ToString());
+                        in.pushKV("address", AssetAuthIndexLabel(spentInfo.addressHash));
                         /** RVN END */
                     }
                 }

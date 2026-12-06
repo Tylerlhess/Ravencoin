@@ -453,14 +453,14 @@ void CTxMemPool::addAddressIndex(const CTxMemPoolEntry &entry, const CCoinsViewC
                 std::string assetName;
                 CAmount assetAmount;
                 if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount)) {
-                    const int indexType = prevout.scriptPubKey.IsAssetAuthScript() ? 3 : 1;
+                    const int indexType = 1;
                     CMempoolAddressDeltaKey key(indexType, hashBytes, assetName, txhash, j, 1);
                     CMempoolAddressDelta delta(entry.GetTime(), assetAmount * -1, input.prevout.hash, input.prevout.n);
                     mapAddress.insert(std::make_pair(key, delta));
                     inserted.push_back(key);
-                } else if (prevout.scriptPubKey.IsAssetAuthScript()) {
+                } else if (prevout.scriptPubKey.IsPayToAssetAuthHash()) {
                     // Direct P2AH spend
-                    uint160 p2ahHash(std::vector<unsigned char>(prevout.scriptPubKey.begin()+3, prevout.scriptPubKey.begin()+23));
+                    uint160 p2ahHash = AssetAuthIndexHash(prevout.scriptPubKey);
                     CMempoolAddressDeltaKey key(3, p2ahHash, RVN, txhash, j, 1);
                     CMempoolAddressDelta delta(entry.GetTime(), prevout.nValue * -1, input.prevout.hash, input.prevout.n);
                     mapAddress.insert(std::make_pair(key, delta));
@@ -498,13 +498,13 @@ void CTxMemPool::addAddressIndex(const CTxMemPoolEntry &entry, const CCoinsViewC
                 CAmount assetAmount;
                 if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount)) {
                     std::pair<addressDeltaMap::iterator, bool> ret;
-                    const int indexType = out.scriptPubKey.IsAssetAuthScript() ? 3 : 1;
+                    const int indexType = 1;
                     CMempoolAddressDeltaKey key(indexType, hashBytes, assetName, txhash, k, 0);
                     mapAddress.insert(std::make_pair(key, CMempoolAddressDelta(entry.GetTime(), assetAmount)));
                     inserted.push_back(key);
-                } else if (out.scriptPubKey.IsAssetAuthScript()) {
+                } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
                     // Direct P2AH receive
-                    uint160 p2ahHash(std::vector<unsigned char>(out.scriptPubKey.begin()+3, out.scriptPubKey.begin()+23));
+                    uint160 p2ahHash = AssetAuthIndexHash(out.scriptPubKey);
                     std::pair<addressDeltaMap::iterator, bool> ret;
                     CMempoolAddressDeltaKey key(3, p2ahHash, RVN, txhash, k, 0);
                     mapAddress.insert(std::make_pair(key, CMempoolAddressDelta(entry.GetTime(), out.nValue)));
@@ -587,10 +587,10 @@ void CTxMemPool::addSpentIndex(const CTxMemPoolEntry &entry, const CCoinsViewCac
         } else if (prevout.scriptPubKey.IsPayToPublicKey()) {
             addressHash = Hash160(prevout.scriptPubKey.begin()+1, prevout.scriptPubKey.end()-1);
             addressType = 1;
-        } else if (AreAssetsDeployed() && prevout.scriptPubKey.IsAssetAuthScript()) {
+        } else if (AreAssetsDeployed() && prevout.scriptPubKey.IsPayToAssetAuthHash()) {
             /** RVN START */
-            // Track spends of direct P2AH outputs under the P2AH identity
-            addressHash = uint160(std::vector<unsigned char>(prevout.scriptPubKey.begin()+3, prevout.scriptPubKey.begin()+23));
+            // Track spends of direct P2AH outputs under Hash160 of the P2AH program
+            addressHash = AssetAuthIndexHash(prevout.scriptPubKey);
             addressType = 3;
             /** RVN END */
         } else {
@@ -890,7 +890,7 @@ void CTxMemPool::removeForReorg(CCoinsViewCache *pcoins, unsigned int nMemPoolHe
             // the whole mempool could amplify a large reorg into excess RAM.
             CCoinsViewCache view(&viewMemPool);
             CValidationState state;
-            if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight)) {
+            if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight, nullptr, AreAssetAuthDeployed())) {
                 txToRemove.insert(it);
                 LogPrint(BCLog::MEMPOOL,
                          "Removing tx %s after PQ asset reorg validation: %s\n",
