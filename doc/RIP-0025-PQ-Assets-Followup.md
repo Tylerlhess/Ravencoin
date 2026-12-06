@@ -577,3 +577,61 @@ The owner-approved bit-13 dates are in `src/chainparams.cpp` at
 `verifychain 4 2016` passed. Final-SHA CI and package review remain
 required; this historical check cannot prove future activation or
 unknown side branches.
+
+## 21. The Protected-Program Family
+
+Section 20 describes protected assets held at a PQ key. That form alone removes
+script functionality from assets once bit 13 is active: no multisig custody,
+timelocks, escrow or swaps, and a P2AH can't hold assets. The candidate
+generalizes the form so that every holder is a native witness program:
+
+| Holder | Native output | Asset prefix (byte 1) | How a move is authorized |
+|---|---|---|---|
+| PQ key | `OP_2 <SHA256(pk)>` | `OP_1` | Matching v2 anchor: ML-DSA signature |
+| PQ script | `OP_3 <SHA256(script)>` | `OP_3` | Matching v3 anchor: script execution |
+| P2AH | `OP_4 <SHA256(preimage)>` | `OP_4` | Preimage in the scriptSig, plus owner-token movement |
+
+The 25-byte prefix shape, the asset opcode at byte 25, the `HASH160(program)`
+holder ID and the trailing 32-byte program are the same in all three.
+`CheckTxPQAssets` requires an anchor of the same witness version and program for
+each distinct PQ key or script holder among a transaction's protected asset
+inputs. The anchor's own validation is what authorizes the move, so one spend of
+a script can authorize every asset held under that script in the transaction.
+
+Recipients are written `assetID|<PQ key address>` or `assetID|<PQ script address>`,
+or as a bare P2AH address. In the first two, `assetID` must equal
+`HASH160(program)`.
+
+The wallet keeps a holding's form when it returns asset change and owner tokens,
+and refreshes the anchor at the same witness version. Assets at partly owned or
+timelocked scripts are tracked as watch-only and are moved with raw transactions:
+every signer runs `signrawtransaction`, and `combinerawtransaction` merges the
+results. Include both the asset input and the anchor input.
+
+Assets at a script have no signature of their own, so the anchor is their only
+authorization. Consensus therefore requires each anchor for an asset at its own
+script to sign exact `SIGHASH_ALL`. Otherwise an anchor signed `SINGLE` or `NONE`
+with `ANYONECANPAY`, for example the RVN side of a swap, would let anyone add
+every asset coin at that script and take them. The rule covers any signature
+reused that way, so signing a plain RVN spend from the script with a narrow
+sighash stays safe, but script-held assets can't use the usual
+`SINGLE|ANYONECANPAY` partial-swap flow. Use a fully signed transaction.
+
+Limitations:
+
+- **Relative timelocks don't protect assets at a script.** BIP68 and
+  `OP_CHECKSEQUENCEVERIFY` are checked against the anchor coin's age, not the
+  asset coin's. Anyone can pay a small amount to a script and let it age, so a
+  CSV branch can move assets deposited moments ago. Use `OP_CHECKLOCKTIMEVERIFY`
+  for escrow and HTLC deadlines on assets.
+- **Authority is only as strong as the current holding.** An owner token still in
+  a classical pre-activation output can be moved with ECDSA into a PQ program,
+  and from then on it is a valid P2AH root. Migrate owner tokens early.
+- Asset IDs and restricted-asset tags for PQ key and script holders still use the
+  20-byte holder ID (section 7). P2AH tags and freezes use the full 32 bytes, and
+  the spend and qualifier checks look them up by that same identity.
+- `importpqscript` does not rescan, so import before the address receives funds
+  or rescan afterwards. `dumpwallet` does not export witness scripts, so back up
+  the wallet file.
+- Ordinary sends can spend an anchor, as section 17 describes for PQ keys. The
+  asset is safe but can't move until the anchor is funded again.

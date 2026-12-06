@@ -1691,6 +1691,17 @@ bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsVi
                         vAuthorizer[i] = 1;
                 }
             }
+            // RIP-25: a witness-v3 anchor for assets held at its script must also
+            // commit to the whole transaction: those assets have no signature of
+            // their own. v2 signatures are always SIGHASH_ALL.
+            if (flags & SCRIPT_VERIFY_PQ_HYBRID) {
+                std::vector<uint8_t> vAnchors;
+                if (MarkPQAnchorsNeedingSighashAll(tx, inputs, vAnchors)) {
+                    fPerInputSighash = true;
+                    for (size_t i = 0; i < vAnchors.size(); i++)
+                        vAuthorizer[i] |= vAnchors[i];
+                }
+            }
             /** RVN END */
 
             uint256 hashCacheEntry;
@@ -2092,9 +2103,9 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                             addressUnspentIndex.push_back(
                                     std::make_pair(CAddressUnspentKey(indexType, uint160(hashBytes), assetName, hash, k),
                                                    CAddressUnspentValue()));
-                        } else if (indexType == 3) {
+                        } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
                             // Undo a direct P2AH receive
-                            hashBytes = uint160(std::vector<unsigned char>(out.scriptPubKey.begin()+3, out.scriptPubKey.begin()+23));
+                            hashBytes = AssetAuthIndexHash(out.scriptPubKey);
                             addressIndex.push_back(std::make_pair(
                                     CAddressIndexKey(3, hashBytes, pindex->nHeight, i, hash, k, false), out.nValue));
                             addressUnspentIndex.push_back(std::make_pair(
@@ -2442,9 +2453,9 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                                         CAddressUnspentKey(indexType, uint160(hashBytes), assetName, input.prevout.hash,
                                                            input.prevout.n),
                                         CAddressUnspentValue(assetAmount, prevout.scriptPubKey, undo.nHeight)));
-                            } else if (indexType == 3) {
+                            } else if (prevout.scriptPubKey.IsPayToAssetAuthHash()) {
                                 // Undo a direct P2AH spend
-                                hashBytes = uint160(std::vector<unsigned char>(prevout.scriptPubKey.begin()+3, prevout.scriptPubKey.begin()+23));
+                                hashBytes = AssetAuthIndexHash(prevout.scriptPubKey);
                                 addressIndex.push_back(std::make_pair(
                                         CAddressIndexKey(3, hashBytes, pindex->nHeight, i, hash, j, true), prevout.nValue * -1));
                                 addressUnspentIndex.push_back(std::make_pair(
@@ -3342,9 +3353,9 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
                                     std::make_pair(CAddressUnspentKey(indexType, hashBytes, assetName, txhash, k),
                                                    CAddressUnspentValue(assetAmount, out.scriptPubKey,
                                                                         pindex->nHeight)));
-                        } else if (indexType == 3) {
+                        } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
                             // Direct P2AH output: index the RVN value under the P2AH identity
-                            hashBytes = uint160(std::vector<unsigned char>(out.scriptPubKey.begin()+3, out.scriptPubKey.begin()+23));
+                            hashBytes = AssetAuthIndexHash(out.scriptPubKey);
                             addressIndex.push_back(std::make_pair(
                                     CAddressIndexKey(3, hashBytes, pindex->nHeight, i, txhash, k, false), out.nValue));
                             addressUnspentIndex.push_back(std::make_pair(

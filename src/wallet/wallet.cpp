@@ -1022,19 +1022,26 @@ bool CWallet::LoadCScript(const CScript& redeemScript)
 
 bool CWallet::AddAssetAuthPreimage(const std::vector<unsigned char>& vchPreimage)
 {
-    if (!CCryptoKeyStore::AddAssetAuthPreimage(vchPreimage))
-        return false;
     uint256 hash;
     CSHA256().Write(vchPreimage.data(), vchPreimage.size()).Finalize(hash.begin());
+    // Adding a known preimage again changes nothing: it hashes to the same record.
+    std::vector<unsigned char> vchStored;
+    if (GetAssetAuthPreimage(hash, vchStored))
+        return true;
+    if (!CCryptoKeyStore::AddAssetAuthPreimage(vchPreimage))
+        return false;
     return CWalletDB(*dbw).WriteAssetAuthPreimage(hash, vchPreimage);
 }
 
 bool CWallet::AddWitnessV3Script(const CScript& witnessScript)
 {
-    if (!CCryptoKeyStore::AddWitnessV3Script(witnessScript))
-        return false;
     uint256 hash;
     CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(hash.begin());
+    // Adding a known script again changes nothing: it hashes to the same record.
+    if (HaveWitnessV3Script(hash))
+        return true;
+    if (!CCryptoKeyStore::AddWitnessV3Script(witnessScript))
+        return false;
     return CWalletDB(*dbw).WriteWitnessV3Script(hash, witnessScript);
 }
 
@@ -3478,7 +3485,7 @@ void CWallet::AvailableCoinsAll(std::vector<COutput>& vCoins, std::map<std::stri
                         continue;
 
                     if (IsAssetNameAnRestricted(output_data.assetName)) {
-                        if (passets->CheckForAssetSpendRestriction(output_data.assetName, output_data.destination, AreAssetAuthDeployed())) {
+                        if (passets->CheckForAssetSpendRestriction(output_data.assetName, AssetRestrictionDestination(pcoin->tx->vout[i].scriptPubKey, output_data.destination), AreAssetAuthDeployed())) {
                             continue;
                         }
                     }

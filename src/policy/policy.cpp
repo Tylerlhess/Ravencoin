@@ -370,6 +370,9 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
             const auto& stack = tx.vin[i].scriptWitness.stack;
             if (stack.empty() || stack.back().size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
                 return false;
+            const CScript witnessScript(stack.back().begin(), stack.back().end());
+            if (witnessScript.GetSigOpCount(true) > MAX_STANDARD_PQ_SCRIPT_SIGOPS)
+                return false;
             if (stack.size() - 1 > MAX_STANDARD_PQ_SCRIPT_STACK_ITEMS)
                 return false;
             for (unsigned int j = 0; j + 1 < stack.size(); j++) {

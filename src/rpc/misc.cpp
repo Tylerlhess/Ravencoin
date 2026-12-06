@@ -724,16 +724,33 @@ bool getAddressFromIndex(const int &type, const uint160 &hash, std::string &addr
     return true;
 }
 
+//! Adds the index keys of an address. A P2AH has two: its native RVN outputs are
+//! type 3 and the assets it holds are type 1, both under Hash160 of its program.
+//! A protected asset destination ("assetID|PQ address") maps to its holder ID.
+static void AddAddressIndexKeys(const std::string& str, std::vector<std::pair<uint160, int> >& addresses)
+{
+    CKeyID assetID;
+    uint256 program;
+    int nVersion = 0;
+    if (DecodeProtectedAssetDestination(str, assetID, program, nVersion)) {
+        const uint160 hashBytes(assetID);
+        addresses.push_back(std::make_pair(hashBytes, 1));
+        if (nVersion == 4)
+            addresses.push_back(std::make_pair(hashBytes, 3));
+        return;
+    }
+    CRavenAddress address(str);
+    uint160 hashBytes;
+    int type = 0;
+    if (!address.GetIndexKey(hashBytes, type))
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
+    addresses.push_back(std::make_pair(hashBytes, type));
+}
+
 bool getAddressesFromParams(const UniValue& params, std::vector<std::pair<uint160, int> > &addresses)
 {
     if (params[0].isStr()) {
-        CRavenAddress address(params[0].get_str());
-        uint160 hashBytes;
-        int type = 0;
-        if (!address.GetIndexKey(hashBytes, type)) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
-        }
-        addresses.push_back(std::make_pair(hashBytes, type));
+        AddAddressIndexKeys(params[0].get_str(), addresses);
     } else if (params[0].isObject()) {
 
         UniValue addressValues = find_value(params[0].get_obj(), "addresses");
@@ -745,13 +762,7 @@ bool getAddressesFromParams(const UniValue& params, std::vector<std::pair<uint16
 
         for (std::vector<UniValue>::iterator it = values.begin(); it != values.end(); ++it) {
 
-            CRavenAddress address(it->get_str());
-            uint160 hashBytes;
-            int type = 0;
-            if (!address.GetIndexKey(hashBytes, type)) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
-            }
-            addresses.push_back(std::make_pair(hashBytes, type));
+            AddAddressIndexKeys(it->get_str(), addresses);
         }
     } else {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");

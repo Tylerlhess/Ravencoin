@@ -182,6 +182,8 @@ private:
 
 protected:
     virtual bool VerifySignature(const std::vector<unsigned char> &vchSig, const CPubKey &vchPubKey, const uint256 &sighash) const;
+    //! ML-DSA-44 verification of a fixed-size signature and public key
+    virtual bool VerifyPQSignature(const unsigned char* pSig, const unsigned char* pPubKey, const uint256& sighash) const;
 
 public:
     TransactionSignatureChecker(const CTransaction *txToIn, unsigned int nInIn, const CAmount &amountIn) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(nullptr), pqSignatureContext(Consensus::NullPQSignatureContext()) {}

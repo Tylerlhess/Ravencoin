@@ -280,7 +280,26 @@ For witness version 2, a new element size limit applies:
 static const unsigned int MAX_PQ_WITNESS_ELEMENT_SIZE = 4096; // bytes
 ```
 
-This limit applies only to witness v2 stack elements. Witness v0 and legacy script limits are unchanged.
+This limit applies to witness v2 stack elements and to witness v3 as described in section 3.5. Witness v0 and legacy script limits are unchanged.
+
+#### 3.5 Witness Version 3: PQ Script Hash
+
+Under bit 12, `OP_3 <SHA256(witnessScript)>` is a post-quantum script output. The witness is the script's arguments followed by the witness script, and the script must hash to the program. Addresses are bech32m with witness version 3.
+
+Execution uses `SIGVERSION_WITNESS_V3_PQ`:
+
+- `OP_CHECKSIG` and `OP_CHECKMULTISIG` (and their `VERIFY` forms) verify ML-DSA-44 only. A public key must be 1312 bytes and a signature 2420 bytes plus one sighash byte. There is no ECDSA path inside v3.
+- The digest is a domain-tagged BIP143-style hash that commits to the witness script and amount. `ALL`, `NONE`, `SINGLE` and `ANYONECANPAY` are supported for plain RVN spends. Where the transaction also spends an asset held at the same script, the anchor must sign exact `SIGHASH_ALL`, because those assets carry no signature of their own (see the asset design note, section 21).
+- Witness items and script pushes may be up to 4096 bytes, and the witness script up to 25,600 bytes (`MAX_PQ_WITNESS_SCRIPT_SIZE`), which fits 15-of-15 with inline keys. Opcode and stack limits are unchanged, and a clean stack is required.
+- `OP_CHECKLOCKTIMEVERIFY`, `OP_CHECKSEQUENCEVERIFY` and hash opcodes work as usual.
+
+Each signature check in the witness script costs `PQ_WITNESS_V2_SIGOPS_COST` (2) units, and a standard script may contain at most 20 checks. The PQ witness discount applies to 2421-byte witness items and to 1312-byte pushes inside the witness script. It's granted by size, so it can be claimed for data that isn't a signature or key. That makes such data cheaper but doesn't lift the serialized block size limits.
+
+The wallet can build and sign single-key and m-of-n templates, optionally behind a CLTV or CSV prefix (`addpqmultisigaddress`, `importpqscript`, `createpqscriptaddress`, `getpqpubkey`). `signrawtransaction` and `combinerawtransaction` handle partial signatures. Scripts the wallet can fully satisfy are spendable. Partly owned or timelocked scripts are watch-only, so ordinary coin selection doesn't pick coins it can't complete.
+
+#### 3.6 Witness Version 4: P2AH
+
+Witness version 4 is native pay-to-asset-hash, specified in [RIP-25 P2AH](RIP-0025-P2AH.md). It requires bit 14 and the PQ asset rules. It carries no signature.
 
 ### 4. Block Weight and Fee Structure
 
@@ -509,19 +528,13 @@ RIP-25 witness-v2 protects native RVN outputs only. It does not change the Raven
 - restricted assets such as `$ASSET`, whose administration depends on `ASSET!`;
 - qualifier and sub-qualifier assets.
 
-This scope statement describes the approved bit 12 baseline and the default
-public-network state. A 4.8.1 working branch has separate, approved future
-bit-13 windows for testnet and mainnet. Once bit 13 activates, new asset
-and owner-token outputs
-commit to a PQ program. Spending them requires a matching native RVN
-witness-v2 input signed with ML-DSA-44, without an ECDSA signature. Asset
-and owner-token outputs use an asset carrier keyed by the PQ program, not a
-direct witness-v2 script. Outputs created before activation remain classically
-spendable. Their owners may migrate voluntarily by sending them to new
-PQ-protected outputs; activation does not protect historical holdings
-retroactively. This candidate is outside the approved PR #1281 semantics
-and is not yet qualified for public-network release. See the linked asset
-extension note for its constraints and release blockers.
+This scope statement describes the bit 12 baseline and the default public-network state. Bit 13 has separate future windows for testnet and mainnet. Once it activates, new asset and owner-token outputs must be in protected form, held at one of:
+
+- a PQ key (`OP_1 OP_1`), moved with a matching witness-v2 anchor input;
+- a PQ script (`OP_1 OP_3`), moved with a matching witness-v3 anchor input, whose script execution authorizes the move;
+- a P2AH (`OP_1 OP_4`, also needing bit 14), moved by owner-token authorization with its preimage in the scriptSig and no anchor.
+
+Anchors match by witness version and program. Outputs created before activation remain classically spendable. Their owners may migrate voluntarily by sending them to new protected outputs; activation does not protect historical holdings retroactively. This candidate is not yet qualified for public-network release. See the linked asset extension note for its constraints and release blockers.
 
 A wallet or raw-transaction RPC must reject a witness-v2 PQ destination when constructing an asset-bearing output. Appending `OP_RVN_ASSET` data to an `OP_2 <32-byte-program>` script does not create a PQ asset output: it makes the script cease to be a witness program, and current consensus rejects the misplaced asset opcode.
 

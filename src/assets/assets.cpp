@@ -2037,6 +2037,10 @@ bool AssetAuthPreimageFromScriptSig(const CScript& scriptSig, CAssetAuthPreimage
     if (pc != scriptSig.end()) // Must be exactly one push
         return false;
 
+    // A non-minimal push is unsigned data a miner could change, altering the txid
+    if (scriptSig != CScript() << vchPreimage)
+        return false;
+
     // F-09: no logging inside this boolean speculative parser; callers decide
     // what (if anything) to report. F-07: identical strict framing/decoding
     // rules as every other ingress path.
@@ -2074,6 +2078,68 @@ bool IsAssetAuthAuthorizerCoin(const Coin& coin)
     std::vector<unsigned char> witnessProgram;
     return coin.out.scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
            witnessVersion == 3 && witnessProgram.size() == 32;
+}
+
+bool MarkPQAnchorsNeedingSighashAll(const CTransaction& tx, const CCoinsViewCache& inputs, std::vector<uint8_t>& vMarked)
+{
+    vMarked.resize(tx.vin.size(), 0);
+    if (tx.IsCoinBase())
+        return false;
+    std::set<uint256> setScriptHolders;
+    for (const CTxIn& input : tx.vin) {
+        const Coin& coin = inputs.AccessCoin(input.prevout);
+        uint256 program;
+        int nVersion = 0;
+        if (!coin.IsSpent() && coin.IsAsset() &&
+            GetPQAssetProgramVersion(coin.out.scriptPubKey, program, nVersion) && nVersion == 3)
+            setScriptHolders.insert(program);
+    }
+    if (setScriptHolders.empty())
+        return false;
+    bool fMarked = false;
+    for (size_t i = 0; i < tx.vin.size(); i++) {
+        const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
+        int nVersion = -1;
+        std::vector<unsigned char> witnessProgram;
+        if (coin.IsSpent() || !coin.out.scriptPubKey.IsWitnessProgram(nVersion, witnessProgram) ||
+            nVersion != 3 || witnessProgram.size() != 32)
+            continue;
+        if (setScriptHolders.count(uint256(witnessProgram))) {
+            vMarked[i] = 1;
+            fMarked = true;
+        }
+    }
+    return fMarked;
+}
+
+CTxDestination AssetRestrictionDestination(const CScript& assetScript, const CTxDestination& holder)
+{
+    uint256 program;
+    int nVersion = 0;
+    if (GetPQAssetProgramVersion(assetScript, program, nVersion) && nVersion == 4)
+        return CAssetAuthID(program);
+    return holder;
+}
+
+std::string AssetRestrictionAddress(const CScript& assetScript, const std::string& holderAddress)
+{
+    uint256 program;
+    int nVersion = 0;
+    if (GetPQAssetProgramVersion(assetScript, program, nVersion) && nVersion == 4)
+        return EncodeDestination(CAssetAuthID(program));
+    return holderAddress;
+}
+
+std::string AssetRestrictionAddressInTx(const CTransaction& tx, const std::string& holderAddress)
+{
+    for (const CTxOut& out : tx.vout) {
+        uint256 program;
+        int nVersion = 0;
+        if (GetPQAssetProgramVersion(out.scriptPubKey, program, nVersion) && nVersion == 4 &&
+            EncodeDestination(CKeyID(Hash160(program.begin(), program.end()))) == holderAddress)
+            return EncodeDestination(CAssetAuthID(program));
+    }
+    return holderAddress;
 }
 
 bool AssetAuthSpendNeedsOwnerRules(const CTransaction& tx, const CCoinsViewCache& inputs, bool fAssetAuthDeployed)
@@ -5529,7 +5595,8 @@ bool CreateTransferAssetTransaction(CWallet* pwallet, const CCoinControl& coinCo
                 return false;
             }
 
-            if (!transfer.first.ContextualCheckAgainstVerifyString(passets, classicalAddress, strError)) {
+            if (!transfer.first.ContextualCheckAgainstVerifyString(
+                    passets, nHolderVersion == 4 ? address : classicalAddress, strError)) {
                 error = std::make_pair(RPC_INVALID_PARAMETER, strError);
                 return false;
             }
@@ -6614,7 +6681,6 @@ bool ContextualCheckTransferAsset(CAssetsCache* assetCache, const CAssetTransfer
         }
 
 
-        std::string strError = "";
         if (!transfer.ContextualCheckAgainstVerifyString(assetCache, address, strError,
                 pAssetContext ? pAssetContext->fAssetAuthDeployed : AreAssetAuthDeployed())) {
             error("%s : %s", __func__, strError);
@@ -6867,7 +6933,7 @@ bool ContextualCheckReissueAsset(CAssetsCache* assetCache, const CReissueAsset& 
             if (fNotFound) {
                 CNullAssetTxVerifierString current_verifier;
                 if (assetCache->GetAssetVerifierStringIfExists(reissue_asset.strName, current_verifier)) {
-                    if (!ContextualCheckVerifierString(assetCache, current_verifier.verifier_string, strAddress, strError, nullptr,
+                    if (!ContextualCheckVerifierString(assetCache, current_verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress), strError, nullptr,
                             pAssetContext ? pAssetContext->fAssetAuthDeployed : AreAssetAuthDeployed()))
                         return false;
                 } else {
@@ -6878,7 +6944,7 @@ bool ContextualCheckReissueAsset(CAssetsCache* assetCache, const CReissueAsset& 
                     return false;
                 }
             } else {
-                if (!ContextualCheckVerifierString(assetCache, new_verifier.verifier_string, strAddress, strError, nullptr,
+                if (!ContextualCheckVerifierString(assetCache, new_verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress), strError, nullptr,
                         pAssetContext ? pAssetContext->fAssetAuthDeployed : AreAssetAuthDeployed()))
                     return false;
             }

@@ -192,7 +192,11 @@ state under `bip9_softforks`.
 P2AH adds pay-to-asset-hash outputs that are spent with owner-token
 authorization. The commands are `createassetauthaddress`,
 `getassetauthinfo` and `verifyassetauth`, plus the wallet commands
-`addassetauthaddress`, `listassetauthutxos` and `spendassetauth`. Mineable
+`addassetauthaddress`, `listassetauthutxos` and `spendassetauth`. P2AH is
+native witness version 4 with a 256-bit commitment and needs the bit-13 PQ
+asset rules. Authorization roots are owner tokens at a PQ key or PQ script;
+classical owner tokens don't authorize. See
+[RIP-25 P2AH](../RIP-0025-P2AH.md). Mineable
 assets (`&NAME`) mint through optional coinbase claims; see
 [the mineable assets RIP](../rip-mineable-assets.md) and the
 `getmineableaccrual` command. Both are consensus changes. Validators must
@@ -200,6 +204,23 @@ upgrade before either deployment becomes ACTIVE.
 
 The testnet windows for bits 13, 14 and 15 are already open. Testnet
 activation needs only enough miners running this release and signaling.
+
+## Post-quantum scripts and assets under scripts
+
+Bit 12 adds witness version 3, a post-quantum script hash. Inside it,
+`OP_CHECKSIG` and `OP_CHECKMULTISIG` verify ML-DSA-44 only. It supports m-of-n,
+timelocks and hashlocks. New wallet commands are `getpqpubkey`,
+`createpqscriptaddress`, `importpqscript` and `addpqmultisigaddress`.
+
+Under bit 13, assets and owner tokens can be held at a PQ key, a PQ script or,
+with bit 14, a P2AH. `issue`, `reissue`, `transfer` and `createrawtransaction`
+accept `assetID|PQ address` or a bare P2AH address. See
+[RIP-25 section 3.5](../RIP-0025-PQ-Signatures.md) and
+[the asset design note, section 21](../RIP-0025-PQ-Assets-Followup.md).
+
+Assets at partly owned or timelocked scripts are watch-only and move through raw
+transactions. Back up the wallet file: `dumpwallet` doesn't export witness
+scripts or P2AH preimages, and the coins can't be spent without them.
 
 ## Other changes
 

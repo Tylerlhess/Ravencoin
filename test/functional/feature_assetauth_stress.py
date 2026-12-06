@@ -19,12 +19,16 @@ Ephemeral chain (one-off debugging)
 -----------------------------------
 Omit --persistent-dir to use a temporary datadir (removed after the run unless
 --nocleanup is set).
+
+RIP-25 model: P2AH is native witness v4, assets go to protected destinations,
+and authorization must root at a protected owner token at a PQ key or script.
 """
 
 import math
 import os
 import shutil
 
+from test_framework.messages import CTransaction, CTxInWitness, from_hex
 from test_framework.test_framework import RavenTestFramework
 from test_framework.util import (
     assert_equal,
@@ -32,6 +36,9 @@ from test_framework.util import (
     connect_nodes_bi,
     initialize_data_dir,
 )
+
+ACTIVATION_ARGS = ['-assetindex', '-fallbackfee=0.0001', '-persistmempool=0',
+                   '-vbparams=pq_assets:0:999999999999']
 
 
 def truncate(number, digits=8):
@@ -59,10 +66,8 @@ class AssetAuthStressTest(RavenTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 2
-        self.extra_args = [
-            ['-assetindex', '-fallbackfee=0.0001', '-persistmempool=0'],
-            ['-assetindex', '-fallbackfee=0.0001', '-persistmempool=0'],
-        ]
+        self.extra_args = [ACTIVATION_ARGS] * 2
+        self.holders = {}
         self.stress_rounds = 5
         self.persistent_dir = None
         self.run_id = 0
@@ -156,31 +161,40 @@ class AssetAuthStressTest(RavenTestFramework):
         """Unique qualifier name for restricted verifier / tag tests."""
         return "#" + self.unique_tag(prefix)
 
+    def tag(self, qual, address):
+        """Tag a P2AH address or the assetID of a protected holder."""
+        n0 = self.nodes[0]
+        self.fund_anchors(qual)
+        n0.addtagtoaddress(qual, address.split('|')[0])
+        n0.generate(1)
+        self.sync_all()
+
+    def issue_restricted(self, qual, base, quantity):
+        """Issue a qualifier and a restricted asset verified by it, at PQ holders."""
+        n0 = self.nodes[0]
+        restricted = "$" + base
+        self.holders[qual] = n0.getnewpqassetaddress()
+        n0.issuequalifierasset(qual, 10, self.holders[qual])
+        n0.generate(1)
+        self.sync_all()
+        self.issue_root(base)
+        self.holders[restricted] = n0.getnewpqassetaddress()
+        self.tag(qual, self.holders[restricted])
+        self.fund_anchors(base)
+        n0.issuerestrictedasset(restricted, quantity, qual, self.holders[restricted])
+        n0.generate(1)
+        self.sync_all()
+        return restricted
+
     def _setup_restricted_on_p2ah(self, n0, n1, qual_prefix, base_prefix):
         """Issue qualifier + restricted asset; return (qual, base, restricted, p2ah, dest)."""
         qual = self.unique_qualifier(qual_prefix)
         base = self.unique_tag(base_prefix)
-        restricted = "$" + base
-        owner = base + "!"
+        restricted = self.issue_restricted(qual, base, 5000)
 
-        n0.issuequalifierasset(qual, 10)
-        n0.issue(base, 100)
-        n0.generate(1)
-        self.sync_all()
-
-        dest = n0.getnewaddress()
-        n0.addtagtoaddress(qual, dest)
-        n0.generate(1)
-        self.sync_all()
-        n0.issuerestrictedasset(restricted, 5000, qual, dest)
-        n0.generate(1)
-        self.sync_all()
-
-        p2ah = n0.addassetauthaddress(1, [owner])['address']
-        n0.addtagtoaddress(qual, p2ah)
-        n0.generate(1)
-        self.sync_all()
-        return qual, base, restricted, p2ah, dest
+        p2ah = n0.addassetauthaddress(1, [base + "!"])['address']
+        self.tag(qual, p2ah)
+        return qual, base, restricted, p2ah, self.holders[restricted]
 
     def recover_persistent_state(self):
         """Reconcile nodes after an aborted prior run left mempools diverged."""
@@ -278,32 +292,60 @@ class AssetAuthStressTest(RavenTestFramework):
     def activate(self):
         n0 = self.nodes[0]
         info = n0.getblockchaininfo()
-        assets_status = info['bip9_softforks']['assets']['status']
-        auth_status = info['bip9_softforks']['assetauth']['status']
-        restricted_status = info['bip9_softforks']['messaging_restricted']['status']
-        if (assets_status == "active" and auth_status == "active"
-                and restricted_status == "active"):
-            self.log.info("Assets/assetauth/restricted already active at height %d — continuing chain" % info['blocks'])
+        # The PQ asset rules apply a period after the deployment reports active
+        if info['blocks'] >= 870:
+            self.log.info("Assets/assetauth/restricted/PQ rules already active at height %d — continuing chain" % info['blocks'])
             return
-        self.log.info("Activating assets + assetauth + restricted (height %d)" % info['blocks'])
-        needed = max(0, 432 - info['blocks'])
-        if needed:
-            n0.generate(needed)
-            self.sync_all()
+        self.log.info("Activating assets + assetauth + restricted + PQ asset rules (height %d)" % info['blocks'])
+        n0.generate(870 - info['blocks'])
+        self.sync_all()
         info = n0.getblockchaininfo()
         assert_equal("active", info['bip9_softforks']['assets']['status'])
         assert_equal("active", info['bip9_softforks']['assetauth']['status'])
         assert_equal("active", info['bip9_softforks']['messaging_restricted']['status'])
+        assert_equal("active", info['bip9_softforks']['pq_assets']['status'])
+
+    def issue_root(self, name, quantity=100):
+        """Issue an asset whose owner token sits at a PQ key of node 0. The
+        name may be given with or without the owner tag."""
+        n0 = self.nodes[0]
+        base = name.rstrip("!")
+        holder = n0.getnewpqassetaddress()
+        n0.issue(base, quantity, holder)
+        n0.generate(1)
+        self.sync_all()
+        self.holders[base] = holder
+        self.holders[base + "!"] = holder
+        return holder
+
+    def fund_anchors(self, *assets):
+        """Fund PQ holder anchors in one transaction, right before use: ordinary
+        sends can spend anchors."""
+        n0 = self.nodes[0]
+        n0.sendmany('', {self.holders[asset].split('|')[1]: 2 for asset in assets})
+        n0.generate(1)
+        self.sync_all()
+
+    def move_asset(self, asset, quantity, dest):
+        """Move an asset away from its PQ holder, with a fresh anchor."""
+        self.fund_anchors(asset)
+        self.nodes[0].transfer(asset, quantity, dest)
+        self.nodes[0].generate(1)
+        self.sync_all()
+
+    def p2ah_inputs(self, txid, preimage):
+        """The inputs of a transaction that reveal this preimage as their witness."""
+        rawtx = self.nodes[0].getrawtransaction(txid, 1)
+        return [vin for vin in rawtx['vin'] if vin.get('txinwitness') == [preimage]]
 
     def stress_simple_spend(self):
         n0, n1 = self.nodes[0], self.nodes[1]
         tag = self.unique_tag("STR")
-        n0.issue(tag, 1000)
-        n0.generate(1)
-        self.sync_all()
+        self.issue_root(tag, 1000)
 
         p2ah = n0.addassetauthaddress(1, [tag + "!"])
         self.ensure_p2ah_hop_funded(n0, p2ah['address'], min_rvn=40.0, chunk=50.0)
+        self.fund_anchors(tag)
 
         dest = n1.getnewaddress()
         spend = n0.spendassetauth(p2ah['address'], {dest: 10.0})
@@ -320,25 +362,25 @@ class AssetAuthStressTest(RavenTestFramework):
         n0, n1 = self.nodes[0], self.nodes[1]
         root = self.unique_tag("RT") + "!"
         leaf = self.unique_tag("LF") + "!"
-        n0.issue(root.replace("!", ""), 100)
-        n0.issue(leaf.replace("!", ""), 100)
-        n0.generate(1)
-        self.sync_all()
+        self.issue_root(root)
+        self.issue_root(leaf)
 
         p2ah_root = n0.addassetauthaddress(1, [root])
         p2ah_leaf = n0.addassetauthaddress(1, [leaf])
 
-        n0.transfer(leaf, 1, p2ah_root['address'])
+        self.move_asset(leaf, 1, p2ah_root['address'])
         # Over-fund the leaf hop; top up again before the second spend so fee
         # selection never depends on thin change left after hop 1.
         self.ensure_p2ah_hop_funded(n0, p2ah_leaf['address'], min_rvn=40.0, chunk=50.0)
+        self.fund_anchors(root)
 
         dest = n1.getnewaddress()
         spend = n0.spendassetauth(p2ah_leaf['address'], {dest: 5.0})
         assert_equal(spend['owner_assets_moved'], [root, leaf])
 
+        # The root stays at its PQ holder, the chained token returns to its P2AH
         moved = dict(zip(spend['owner_assets_moved'], spend['owner_asset_destinations']))
-        assert moved[root] != p2ah_root['address']
+        assert_equal(moved[root], self.holders[root])
         assert_equal(moved[leaf], p2ah_root['address'])
 
         verify = n0.verifyassetauth(n0.getrawtransaction(spend['txid']))
@@ -348,6 +390,7 @@ class AssetAuthStressTest(RavenTestFramework):
         self.sync_all()
 
         self.ensure_p2ah_hop_funded(n0, p2ah_leaf['address'], min_rvn=25.0, chunk=50.0)
+        self.fund_anchors(root)
         dest2 = n1.getnewaddress()
         spend2 = n0.spendassetauth(p2ah_leaf['address'], {dest2: 1.0})
         assert root in spend2['owner_assets_moved']
@@ -361,11 +404,9 @@ class AssetAuthStressTest(RavenTestFramework):
         a = self.unique_tag("BA") + "!"
         b = self.unique_tag("BB") + "!"
         c = self.unique_tag("BC") + "!"
-        n0.issue(a.replace("!", ""), 100)
-        n0.issue(b.replace("!", ""), 100)
-        n0.issue(c.replace("!", ""), 100)
-        n0.generate(1)
-        self.sync_all()
+        self.issue_root(a)
+        self.issue_root(b)
+        self.issue_root(c)
 
         p2ah = n0.addassetauthaddress(2, [a, b, c])
 
@@ -374,6 +415,7 @@ class AssetAuthStressTest(RavenTestFramework):
         self.register_p2ah_hop(p2ah['address'])
         n0.generate(1)
         self.sync_all()
+        self.fund_anchors(a, b, c)
 
         assert_equal(len(n0.listassetauthutxos(p2ah['address'])), 2)
 
@@ -382,9 +424,7 @@ class AssetAuthStressTest(RavenTestFramework):
         spend = n0.spendassetauth(p2ah['address'], {dest: 45.0})
         assert_equal(len(spend['owner_assets_moved']), 2)
 
-        rawtx = n0.getrawtransaction(spend['txid'], 1)
-        p2ah_inputs = [vin for vin in rawtx['vin'] if 'assetAuthPreimage' in vin]
-        assert_equal(len(p2ah_inputs), 2)
+        assert_equal(len(self.p2ah_inputs(spend['txid'], p2ah['preimage'])), 2)
 
         n0.generate(1)
         self.sync_all()
@@ -393,19 +433,19 @@ class AssetAuthStressTest(RavenTestFramework):
         n0, n1 = self.nodes[0], self.nodes[1]
         owner = self.unique_tag("OWN") + "!"
         token = self.unique_tag("TOK")
-        n0.issue(owner.replace("!", ""), 100)
-        n0.issue(token, 1000)
-        n0.generate(1)
-        self.sync_all()
+        self.issue_root(owner)
+        self.issue_root(token, 1000)
 
         p2ah = n0.addassetauthaddress(1, [owner])
-        n0.transfer(token, 500, p2ah['address'])
+        self.move_asset(token, 500, p2ah['address'])
         self.ensure_p2ah_hop_funded(n0, p2ah['address'], min_rvn=25.0, chunk=40.0)
+        self.fund_anchors(owner)
 
-        dest = n1.getnewaddress()
+        dest = n1.getnewpqassetaddress()
         spend = n0.spendassetauth(p2ah['address'], {dest: {'transfer': {token: 100}}})
         assert_equal(spend['owner_assets_moved'], [owner])
 
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
         assert_equal(float(n1.listmyassets(token)[token]), 100.0)
@@ -422,31 +462,26 @@ class AssetAuthStressTest(RavenTestFramework):
         heavy_asset = self.unique_tag("HVY")
 
         for name in (gate_a, gate_b, gate_c, vault_a, vault_b, vault_c):
-            n0.issue(name.replace("!", ""), 100)
-        n0.issue(heavy_asset, 10000)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(name)
+        self.issue_root(heavy_asset, 10000)
 
         p2ah_outer = n0.addassetauthaddress(2, [gate_a, gate_b, gate_c])
         p2ah_inner = n0.addassetauthaddress(1, [vault_a, vault_b, vault_c])
 
-        n0.transfer(vault_a, 1, p2ah_outer['address'])
-        n0.generate(1)
-        self.sync_all()
+        self.move_asset(vault_a, 1, p2ah_outer['address'])
 
         self.ensure_p2ah_hop_funded(n0, p2ah_inner['address'], min_rvn=40.0, chunk=50.0)
         for amount in (100, 150, 200, 250):
-            n0.transfer(heavy_asset, amount, p2ah_inner['address'])
-        n0.generate(1)
-        self.sync_all()
+            self.move_asset(heavy_asset, amount, p2ah_inner['address'])
 
         utxos = n0.listassetauthutxos(p2ah_inner['address'])
         assert len(utxos) >= 5
         asset_utxos = [u for u in utxos if 'asset' in u and u['asset']['name'] == heavy_asset]
         assert len(asset_utxos) >= 4
 
+        self.fund_anchors(gate_a, gate_b, gate_c)
         dest_rvn = n1.getnewaddress()
-        dest_asset = n1.getnewaddress()
+        dest_asset = n1.getnewpqassetaddress()
         spend = n0.spendassetauth(
             p2ah_inner['address'],
             {dest_rvn: 5.0, dest_asset: {'transfer': {heavy_asset: 400}}},
@@ -458,11 +493,13 @@ class AssetAuthStressTest(RavenTestFramework):
         verify = n0.verifyassetauth(n0.getrawtransaction(spend['txid']))
         assert_equal(verify['valid'], True)
 
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
         assert float(n1.listmyassets(heavy_asset)[heavy_asset]) >= 400.0
 
         self.ensure_p2ah_hop_funded(n0, p2ah_inner['address'], min_rvn=25.0, chunk=50.0)
+        self.fund_anchors(gate_a, gate_b, gate_c)
         dest2 = n1.getnewaddress()
         spend2 = n0.spendassetauth(p2ah_inner['address'], {dest2: 1.0})
         assert len(spend2['owner_assets_moved']) >= 3
@@ -475,20 +512,19 @@ class AssetAuthStressTest(RavenTestFramework):
         shared_dest = n1.getnewaddress()
 
         setups = [
-            (self.unique_tag("LA"), [self.unique_tag("LAA") + "!", self.unique_tag("LAB") + "!", self.unique_tag("LAC") + "!"]),
-            (self.unique_tag("LB"), [self.unique_tag("LBA") + "!", self.unique_tag("LBB") + "!", self.unique_tag("LBC") + "!"]),
+            [self.unique_tag("LAA") + "!", self.unique_tag("LAB") + "!", self.unique_tag("LAC") + "!"],
+            [self.unique_tag("LBA") + "!", self.unique_tag("LBB") + "!", self.unique_tag("LBC") + "!"],
         ]
 
         p2ah_addrs = []
-        for _, owners in setups:
+        for owners in setups:
             for owner in owners:
-                n0.issue(owner.replace("!", ""), 100)
-            n0.generate(1)
-            self.sync_all()
+                self.issue_root(owner)
             p2ah = n0.addassetauthaddress(1, owners)
             self.ensure_p2ah_hop_funded(n0, p2ah['address'], min_rvn=25.0, chunk=40.0)
             p2ah_addrs.append(p2ah['address'])
 
+        self.fund_anchors(*(setups[0] + setups[1]))
         spend_a = n0.spendassetauth(p2ah_addrs[0], {shared_dest: 5.0})
         spend_b = n0.spendassetauth(p2ah_addrs[1], {shared_dest: 5.0})
         assert spend_a['txid'] != spend_b['txid']
@@ -506,9 +542,7 @@ class AssetAuthStressTest(RavenTestFramework):
         n0, n1 = self.nodes[0], self.nodes[1]
         owners = [self.unique_tag("SA") + "!", self.unique_tag("SB") + "!", self.unique_tag("SC") + "!"]
         for owner in owners:
-            n0.issue(owner.replace("!", ""), 100)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(owner)
         for owner in owners:
             assert owner in n0.listmyassets()
 
@@ -519,40 +553,29 @@ class AssetAuthStressTest(RavenTestFramework):
             n0.sendtoaddress(p2ah['address'], 10.0)
         n0.generate(1)
         self.sync_all()
+        self.fund_anchors(*owners)
 
         spend1 = n0.spendassetauth(p2ah['address'], {shared_dest: 5.0})
-        dual_mempool = True
-        try:
-            spend2 = n0.spendassetauth(p2ah['address'], {shared_dest: 5.0})
-        except Exception as e:
-            dual_mempool = False
-            self.log.info("Second mempool spend from same 1-of-3 P2AH rejected: %s" % e)
-            spend2 = None
+        spend2 = n0.spendassetauth(p2ah['address'], {shared_dest: 5.0})
 
         n0.generate(1)
         self.sync_all()
         received = float(n1.getreceivedbyaddress(shared_dest))
-        assert received >= 5.0
 
-        if dual_mempool:
-            assert spend1['txid'] != spend2['txid']
-            moved1 = set(spend1['owner_assets_moved'])
-            moved2 = set(spend2['owner_assets_moved'])
-            assert len(moved1) == 1
-            assert len(moved2) == 1
-            assert moved1 != moved2
-            assert received >= 10.0
-        else:
-            self.log.info("Observed wallet single-mempool-spend limit; confirmed %.8f RVN" % received)
+        assert spend1['txid'] != spend2['txid']
+        moved1 = set(spend1['owner_assets_moved'])
+        moved2 = set(spend2['owner_assets_moved'])
+        assert len(moved1) == 1
+        assert len(moved2) == 1
+        assert moved1 != moved2
+        assert received >= 10.0
 
     def stress_same_p2ah_sequential_owner_rotation(self):
         """Same 1-of-3 P2AH: confirmed spends in short succession (mine between each)."""
         n0, n1 = self.nodes[0], self.nodes[1]
         owners = [self.unique_tag("SQ") + "!", self.unique_tag("SR") + "!", self.unique_tag("SS") + "!"]
         for owner in owners:
-            n0.issue(owner.replace("!", ""), 100)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(owner)
 
         p2ah = n0.addassetauthaddress(1, owners)
         shared_dest = n1.getnewaddress()
@@ -562,6 +585,7 @@ class AssetAuthStressTest(RavenTestFramework):
         spend_count = 0
         for amount in (5.0, 5.0, 4.0, 4.0):
             self.ensure_p2ah_hop_funded(n0, p2ah['address'], min_rvn=25.0, chunk=50.0)
+            self.fund_anchors(*owners)
             spend = n0.spendassetauth(p2ah['address'], {shared_dest: amount})
             spend_count += 1
             n0.generate(1)
@@ -578,63 +602,28 @@ class AssetAuthStressTest(RavenTestFramework):
         asset_x = self.unique_tag("AX")
         asset_y = self.unique_tag("AY")
         for owner in owners:
-            n0.issue(owner.replace("!", ""), 100)
-        n0.issue(asset_x, 5000)
-        n0.issue(asset_y, 5000)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(owner)
+        self.issue_root(asset_x, 5000)
+        self.issue_root(asset_y, 5000)
 
         p2ah = n0.addassetauthaddress(1, owners)
-        shared_dest = n1.getnewaddress()
-        n0.transfer(asset_x, 300, p2ah['address'])
-        n0.transfer(asset_y, 400, p2ah['address'])
+        shared_dest = n1.getnewpqassetaddress()
+        self.move_asset(asset_x, 300, p2ah['address'])
+        self.move_asset(asset_y, 400, p2ah['address'])
         self.ensure_p2ah_hop_funded(n0, p2ah['address'], min_rvn=25.0, chunk=40.0)
+        self.fund_anchors(*owners)
 
-        spend_x = None
-        spend_y = None
-        dual_asset_block = True
-        try:
-            spend_x = n0.spendassetauth(
-                p2ah['address'], {shared_dest: {'transfer': {asset_x: 100}}},
-            )
-            try:
-                spend_y = n0.spendassetauth(
-                    p2ah['address'], {shared_dest: {'transfer': {asset_y: 150}}},
-                )
-            except Exception as e:
-                dual_asset_block = False
-                self.log.info("Second same-block asset spend rejected: %s" % e)
-        except Exception as e:
-            dual_asset_block = False
-            self.log.info("Same-block asset spend unavailable (%s); trying sequential" % e)
-            spend_x = n0.spendassetauth(
-                p2ah['address'], {shared_dest: {'transfer': {asset_x: 100}}},
-            )
-            n0.generate(1)
-            self.sync_all()
-            spend_y = n0.spendassetauth(
-                p2ah['address'], {shared_dest: {'transfer': {asset_y: 150}}},
-            )
+        spend_x = n0.spendassetauth(p2ah['address'], {shared_dest: {'transfer': {asset_x: 100}}})
+        spend_y = n0.spendassetauth(p2ah['address'], {shared_dest: {'transfer': {asset_y: 150}}})
 
-        if spend_y is None:
-            n0.generate(1)
-            self.sync_all()
-            spend_y = n0.spendassetauth(
-                p2ah['address'], {shared_dest: {'transfer': {asset_y: 150}}},
-            )
-
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
         bal = n1.listmyassets()
-        assert spend_x is not None
-        assert spend_y is not None
         assert float(bal.get(asset_x, 0)) >= 100.0
         assert float(bal.get(asset_y, 0)) >= 150.0
-        if dual_asset_block:
-            assert spend_x['txid'] != spend_y['txid']
-            assert len(set(spend_x['owner_assets_moved']).intersection(spend_y['owner_assets_moved'])) == 0
-        else:
-            self.log.info("Confirmed both asset transfers (sequential fallback for second spend)")
+        assert spend_x['txid'] != spend_y['txid']
+        assert len(set(spend_x['owner_assets_moved']).intersection(spend_y['owner_assets_moved'])) == 0
 
     def stress_one_asset_multisig_multi_dest(self):
         """One owner asset authorizes a single spend to two different 2-of-3 P2AH addresses."""
@@ -644,9 +633,7 @@ class AssetAuthStressTest(RavenTestFramework):
         wa, wb, wc = self.unique_tag("WA") + "!", self.unique_tag("WB") + "!", self.unique_tag("WC") + "!"
 
         for name in (hub, va, vb, vc, wa, wb, wc):
-            n0.issue(name.replace("!", ""), 100)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(name)
 
         p2ah_source = n0.addassetauthaddress(1, [hub])
         vault_a = n0.addassetauthaddress(2, [va, vb, vc])
@@ -655,6 +642,7 @@ class AssetAuthStressTest(RavenTestFramework):
         self.ensure_p2ah_hop_funded(n0, p2ah_source['address'], min_rvn=50.0, chunk=60.0)
         self.register_p2ah_hop(vault_a['address'])
         self.register_p2ah_hop(vault_b['address'])
+        self.fund_anchors(hub)
 
         spend = n0.spendassetauth(
             p2ah_source['address'],
@@ -680,6 +668,7 @@ class AssetAuthStressTest(RavenTestFramework):
         assert rvn_b >= 20.0
 
         # Each vault can spend independently with its own 2-of-3 policy.
+        self.fund_anchors(va, vb, vc, wa, wb, wc)
         dest_a = n1.getnewaddress()
         dest_b = n1.getnewaddress()
         spend_a = n0.spendassetauth(vault_a['address'], {dest_a: 5.0})
@@ -701,55 +690,48 @@ class AssetAuthStressTest(RavenTestFramework):
         wa, wb, wc = self.unique_tag("GD") + "!", self.unique_tag("GE") + "!", self.unique_tag("GF") + "!"
 
         for name in (hub, va, vb, vc, wa, wb, wc):
-            n0.issue(name.replace("!", ""), 100)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(name)
 
         p2ah_hub = n0.addassetauthaddress(1, [hub])
         vault_a = n0.addassetauthaddress(2, [va, vb, vc])
         vault_b = n0.addassetauthaddress(2, [wa, wb, wc])
 
         # Leave only one co-signer in the wallet so the gate key at the hub must be used.
-        n1_addr = n1.getnewaddress()
-        n0.transfer(vc, 1, n1_addr)
-        n0.transfer(wc, 1, n1_addr)
-        n0.transfer(va, 1, p2ah_hub['address'])
-        n0.transfer(wa, 1, p2ah_hub['address'])
+        n1_addr = n1.getnewpqassetaddress()
+        self.move_asset(vc, 1, n1_addr)
+        self.move_asset(wc, 1, n1_addr)
+        self.move_asset(va, 1, p2ah_hub['address'])
+        self.move_asset(wa, 1, p2ah_hub['address'])
         self.ensure_p2ah_hop_funded(n0, vault_a['address'], min_rvn=40.0, chunk=50.0)
         self.ensure_p2ah_hop_funded(n0, vault_b['address'], min_rvn=40.0, chunk=50.0)
+        self.fund_anchors(hub, vb, wb)
 
         dest_a = n1.getnewaddress()
         dest_b = n1.getnewaddress()
-        same_block = True
         spend_a = n0.spendassetauth(vault_a['address'], {dest_a: 5.0})
         assert hub in spend_a['owner_assets_moved']
-        try:
-            spend_b = n0.spendassetauth(vault_b['address'], {dest_b: 5.0})
-        except Exception as e:
-            same_block = False
-            self.log.info("Second chained multisig spend same-block rejected: %s" % e)
-            spend_b = None
+        # The hub token is back at its key but unconfirmed, and the transaction that
+        # returned it spends P2AH inputs, so the wallet won't reuse it until it confirms
+        assert_raises_rpc_error(-4, "Wallet cannot authorize this spend",
+                                n0.spendassetauth, vault_b['address'], {dest_b: 5.0})
 
-        if spend_b is None:
-            n0.generate(1)
-            self.sync_all()
-            self.ensure_p2ah_hop_funded(n0, vault_b['address'], min_rvn=25.0, chunk=50.0)
-            spend_b = n0.spendassetauth(vault_b['address'], {dest_b: 5.0})
+        n0.generate(1)
+        self.sync_all()
+        self.ensure_p2ah_hop_funded(n0, vault_b['address'], min_rvn=25.0, chunk=50.0)
+        self.fund_anchors(hub, wb)
+        spend_b = n0.spendassetauth(vault_b['address'], {dest_b: 5.0})
 
         assert len(spend_a['owner_assets_moved']) >= 2
         assert len(spend_b['owner_assets_moved']) >= 2
-        assert hub in spend_a['owner_assets_moved']
+        assert hub in spend_b['owner_assets_moved']
 
         n0.generate(1)
         self.sync_all()
         assert float(n1.getreceivedbyaddress(dest_a)) >= 5.0
         assert float(n1.getreceivedbyaddress(dest_b)) >= 5.0
 
-        if same_block:
-            assert spend_a['txid'] != spend_b['txid']
-            self.log.info("One hub asset authorized two 2-of-3 vault spends in the same block")
-        else:
-            self.log.info("Hub asset authorized both vaults (sequential fallback for second spend)")
+        assert spend_a['txid'] != spend_b['txid']
+        self.log.info("One hub asset authorized two 2-of-3 vault spends, one block apart")
 
     def stress_subpoena_recovery_seizure_chain(self):
         """Nested 2-of-3 chains: subpoenaed recovery keys seize treasury + admin owner token.
@@ -782,36 +764,33 @@ class AssetAuthStressTest(RavenTestFramework):
         admin = treasury + "!"
 
         for name in (rec_a, rec_b, rec_c, cust_a, cust_b, cust_c, vault_a, vault_b, vault_c):
-            n0.issue(name.replace("!", ""), 100)
-        n0.issue(treasury, 50000)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(name)
+        self.issue_root(treasury, 50000)
 
         recovery_p2ah = n0.addassetauthaddress(2, [rec_a, rec_b, rec_c])
         custody_p2ah = n0.addassetauthaddress(2, [cust_a, cust_b, cust_c])
         vault_p2ah = n0.addassetauthaddress(2, [vault_a, vault_b, vault_c])
 
         # Gate keys sit at the parent layer (recovery holds custody gate, custody holds vault gate).
-        n0.transfer(cust_a, 1, recovery_p2ah['address'])
-        n0.transfer(vault_a, 1, custody_p2ah['address'])
-        n0.transfer(treasury, 40000, vault_p2ah['address'])
-        n0.transfer(admin, 1, vault_p2ah['address'])
+        self.move_asset(cust_a, 1, recovery_p2ah['address'])
+        self.move_asset(vault_a, 1, custody_p2ah['address'])
+        self.move_asset(treasury, 40000, vault_p2ah['address'])
+        self.move_asset(admin, 1, vault_p2ah['address'])
         n0.sendtoaddress(vault_p2ah['address'], 2.0)
         n0.generate(1)
         self.sync_all()
 
         # User-held keys the authority did NOT obtain — only subpoenaed recovery pair remains usable.
-        user_sink = n1.getnewaddress()
-        n0.transfer(rec_c, 1, user_sink)
-        n0.transfer(cust_c, 1, user_sink)
-        n0.transfer(vault_c, 1, user_sink)
-        n0.generate(1)
-        self.sync_all()
+        user_sink = n1.getnewpqassetaddress()
+        self.move_asset(rec_c, 1, user_sink)
+        self.move_asset(cust_c, 1, user_sink)
+        self.move_asset(vault_c, 1, user_sink)
 
-        seizure_asset_dest = n1.getnewaddress()
+        seizure_asset_dest = n1.getnewpqassetaddress()
         seizure_admin_dest = recovery_p2ah['address']
 
         # Phase 1: seize treasury tokens + move admin owner token to recovery custody.
+        self.fund_anchors(rec_a, rec_b, cust_b, vault_b)
         seize1 = n0.spendassetauth(
             vault_p2ah['address'],
             {
@@ -825,6 +804,7 @@ class AssetAuthStressTest(RavenTestFramework):
         assert len([k for k in (cust_a, cust_b) if k in moved]) >= 1
         assert len([k for k in (vault_a, vault_b) if k in moved]) >= 1
 
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
         assert float(n1.listmyassets(treasury)[treasury]) >= 25000.0
@@ -837,24 +817,28 @@ class AssetAuthStressTest(RavenTestFramework):
         self.log.info("Seized %s admin token to recovery P2AH" % admin)
 
         # Phase 2: using the same subpoenaed chain, drain remaining treasury from vault.
-        seizure_asset_dest2 = n1.getnewaddress()
+        self.fund_anchors(rec_a, rec_b, cust_b, vault_b)
+        seizure_asset_dest2 = n1.getnewpqassetaddress()
         seize2 = n0.spendassetauth(
             vault_p2ah['address'],
             {seizure_asset_dest2: {'transfer': {treasury: 10000}}},
         )
         assert len(seize2['owner_assets_moved']) >= 4
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
         total_seized = float(n1.listmyassets(treasury)[treasury])
         assert total_seized >= 35000.0
 
         # Phase 3: recovery P2AH re-spends the seized admin token to a final escrow (full control transfer).
-        final_escrow = n1.getnewaddress()
+        self.fund_anchors(rec_a, rec_b)
+        final_escrow = n1.getnewpqassetaddress()
         admin_spend = n0.spendassetauth(
             recovery_p2ah['address'],
             {final_escrow: {'transfer': {admin: 1}}},
         )
         assert len([k for k in (rec_a, rec_b) if k in admin_spend['owner_assets_moved']]) == 2
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
 
@@ -868,9 +852,7 @@ class AssetAuthStressTest(RavenTestFramework):
         n0 = self.nodes[0]
         self.ensure_spendable_rvn(n0, min_balance=2000)
         tag = self.unique_tag("REJ")
-        n0.issue(tag, 100)
-        n0.generate(1)
-        self.sync_all()
+        self.issue_root(tag)
 
         p2ah = n0.createassetauthaddress(1, [tag + "!"])
         self.ensure_p2ah_hop_funded(n0, p2ah['address'], min_rvn=10.0, chunk=20.0)
@@ -881,16 +863,23 @@ class AssetAuthStressTest(RavenTestFramework):
         inputs = [{'txid': utxo['txid'], 'vout': utxo['vout']}]
         outputs = {dest: float(utxo['amount']) - 0.01}
         rawtx = n0.createrawtransaction(inputs, outputs)
-        spk = n0.getrawtransaction(utxo['txid'], 1)['vout'][utxo['vout']]['scriptPubKey']['hex']
-        prevtxs = [{'txid': utxo['txid'], 'vout': utxo['vout'], 'scriptPubKey': spk,
-                    'assetAuthPreimage': p2ah['preimage'], 'amount': float(utxo['amount'])}]
-        signed = n0.signrawtransaction(rawtx, prevtxs)
+        # The witness is added by hand: signrawtransaction leaves a native P2AH
+        # input's witness out (see feature_assetauth.py), and this refusal has to
+        # reach consensus.
+        tx = from_hex(CTransaction(), rawtx)
+        tx.wit.vtxinwit = [CTxInWitness()]
+        tx.wit.vtxinwit[0].scriptWitness.stack = [bytes.fromhex(p2ah['preimage'])]
         assert_raises_rpc_error(-26, "bad-txns-assetauth-insufficient-owner-movement",
-                                n0.sendrawtransaction, signed['hex'])
+                                n0.sendrawtransaction, tx.serialize_with_witness().hex())
 
-        assert_raises_rpc_error(None, None, n0.spendassetauth, "not_a_p2ah", {dest: 0.1})
-        assert_raises_rpc_error(None, None, n0.addassetauthaddress, 2, [tag + "!"])
-        assert_raises_rpc_error(None, None, n0.addassetauthaddress, 1, [])
+        assert_raises_rpc_error(-5, "Not a P2AH address", n0.spendassetauth, "not_a_p2ah", {dest: 0.1})
+        assert_raises_rpc_error(-8, "not enough owner assets", n0.addassetauthaddress, 2, [tag + "!"])
+        assert_raises_rpc_error(-8, "at least one owner asset", n0.addassetauthaddress, 0, [tag + "!"])
+        assert_raises_rpc_error(-8, "not enough owner assets", n0.addassetauthaddress, 1, [])
+        # A classical address can't receive assets from a P2AH
+        self.fund_anchors(tag)
+        assert_raises_rpc_error(-5, "protected asset destination", n0.spendassetauth, p2ah['address'],
+                                {n0.getnewaddress(): {'transfer': {tag: 1}}}, p2ah['preimage'])
         self.log.info("Rejection paths ok for %s" % tag)
 
     def stress_restricted_p2ah_custody_roundtrip(self):
@@ -898,21 +887,21 @@ class AssetAuthStressTest(RavenTestFramework):
         n0, n1 = self.nodes[0], self.nodes[1]
         qual, base, restricted, p2ah, _dest = self._setup_restricted_on_p2ah(n0, n1, "RQ", "RB")
 
-        n0.transfer(restricted, 250, p2ah)
+        self.move_asset(restricted, 250, p2ah)
         self.ensure_p2ah_hop_funded(n0, p2ah, min_rvn=25.0, chunk=40.0)
 
         utxos = n0.listassetauthutxos(p2ah)
         have = [u for u in utxos if 'asset' in u and u['asset']['name'] == restricted]
         assert len(have) >= 1
 
-        recv = n1.getnewaddress()
-        n0.addtagtoaddress(qual, recv)
-        n0.generate(1)
-        self.sync_all()
+        recv = n1.getnewpqassetaddress()
+        self.tag(qual, recv)
+        self.fund_anchors(base)
 
         spend = n0.spendassetauth(p2ah, {recv: {'transfer': {restricted: 75}}})
         verify = n0.verifyassetauth(n0.getrawtransaction(spend['txid']))
         assert_equal(verify['valid'], True)
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
         assert float(n1.listmyassets(restricted).get(restricted, 0)) >= 75.0
@@ -923,16 +912,16 @@ class AssetAuthStressTest(RavenTestFramework):
         n0, n1 = self.nodes[0], self.nodes[1]
         qual, base, restricted, p2ah, _dest = self._setup_restricted_on_p2ah(n0, n1, "RI", "IB")
 
-        n1_addr = n1.getnewaddress()
-        n0.addtagtoaddress(qual, n1_addr)
-        n0.generate(1)
-        self.sync_all()
-        n0.transfer(restricted, 500, n1_addr)
+        n1_holder = n1.getnewpqassetaddress()
+        self.tag(qual, n1_holder)
+        self.move_asset(restricted, 500, n1_holder)
+        n0.sendtoaddress(n1_holder.split('|')[1], 2)
         n0.generate(1)
         self.sync_all()
 
         n1.transfer(restricted, 80, p2ah)
         n1.sendtoaddress(p2ah, 1.5)
+        self.sync_all()
         n0.generate(1)
         self.sync_all()
 
@@ -947,18 +936,19 @@ class AssetAuthStressTest(RavenTestFramework):
         n0, n1 = self.nodes[0], self.nodes[1]
         qual, base, restricted, p2ah, _dest = self._setup_restricted_on_p2ah(n0, n1, "RF", "FZ")
 
-        n0.transfer(restricted, 100, p2ah)
+        self.move_asset(restricted, 100, p2ah)
         self.ensure_p2ah_hop_funded(n0, p2ah, min_rvn=25.0, chunk=40.0)
 
+        self.fund_anchors(base)
         n0.freezeaddress(restricted, p2ah)
         n0.generate(1)
         self.sync_all()
 
-        recv = n1.getnewaddress()
-        n0.addtagtoaddress(qual, recv)
-        n0.generate(1)
-        self.sync_all()
-        assert_raises_rpc_error(-4, None, n0.spendassetauth, p2ah,
+        recv = n1.getnewpqassetaddress()
+        self.tag(qual, recv)
+        self.fund_anchors(base)
+        assert_raises_rpc_error(-4, "bad-txns-restricted-asset-transfer-from-frozen-address",
+                                n0.spendassetauth, p2ah,
                                 {recv: {'transfer': {restricted: 5}}})
         self.log.info("Freeze on P2AH blocked spend for %s" % restricted)
 
@@ -970,21 +960,12 @@ class AssetAuthStressTest(RavenTestFramework):
         restricted = "$" + base
         owner = base + "!"
 
-        n0.issuequalifierasset(qual, 5)
-        n0.issue(base, 50)
-        n0.generate(1)
-        self.sync_all()
-
-        dest = n0.getnewaddress()
-        n0.addtagtoaddress(qual, dest)
-        n0.generate(1)
-        self.sync_all()
-        n0.issuerestrictedasset(restricted, 1000, qual, dest)
-        n0.generate(1)
-        self.sync_all()
+        self.issue_restricted(qual, base, 1000)
 
         p2ah = n0.addassetauthaddress(1, [owner])['address']
-        assert_raises_rpc_error(-8, None, n0.transfer, restricted, 10, p2ah)
+        self.fund_anchors(restricted)
+        assert_raises_rpc_error(-8, "bad-txns-null-verifier-address-failed-verification",
+                                n0.transfer, restricted, 10, p2ah)
         self.log.info("Untagged P2AH correctly rejected for %s" % restricted)
 
     def run_test(self):
@@ -1017,24 +998,17 @@ class AssetAuthStressTest(RavenTestFramework):
             ("same P2AH sequential owner rotation", self.stress_same_p2ah_sequential_owner_rotation),
             ("dual asset same P2AH same block", self.stress_one_of_three_shared_asset_same_dest),
             ("one asset -> two multisig dests", self.stress_one_asset_multisig_multi_dest),
-            ("one asset two multisig same block", self.stress_one_asset_two_multisig_same_block),
+            ("one asset two multisig vaults", self.stress_one_asset_two_multisig_same_block),
             ("subpoena recovery seizure chain", self.stress_subpoena_recovery_seizure_chain),
+            ("restricted untagged P2AH rejected", self.stress_restricted_untagged_p2ah_rejected),
+            ("rejection paths", self.stress_rejection_paths),
             ("restricted P2AH custody roundtrip", self.stress_restricted_p2ah_custody_roundtrip),
             ("restricted third-party inbound", self.stress_restricted_third_party_inbound),
             ("restricted freeze blocks spend", self.stress_restricted_freeze_blocks_spend),
-            ("restricted untagged P2AH rejected", self.stress_restricted_untagged_p2ah_rejected),
-            ("rejection paths", self.stress_rejection_paths),
         )
-
         for i in range(self.stress_rounds):
             for name, fn in scenarios:
-                self.clear_p2ah_hops()
-                self.ensure_spendable_rvn(self.nodes[0], min_balance=15000)
-                if float(self.nodes[1].getbalance()) < 50:
-                    self.nodes[0].sendtoaddress(self.nodes[1].getnewaddress(), 200)
-                    self.nodes[0].generate(1)
-                    self.sync_all()
-                self.log.info("=== round %d/%d: %s ===" % (i + 1, self.stress_rounds, name))
+                self.prepare_scenario(i, name)
                 fn()
 
         end_height = self.nodes[0].getblockcount()
@@ -1044,6 +1018,15 @@ class AssetAuthStressTest(RavenTestFramework):
         if self.persistent_dir:
             assert end_height > start_height
             self._save_chain_height(end_height)
+
+    def prepare_scenario(self, round_index, name):
+        self.clear_p2ah_hops()
+        self.ensure_spendable_rvn(self.nodes[0], min_balance=15000)
+        if float(self.nodes[1].getbalance()) < 50:
+            self.nodes[0].sendtoaddress(self.nodes[1].getnewaddress(), 200)
+            self.nodes[0].generate(1)
+            self.sync_all()
+        self.log.info("=== round %d/%d: %s ===" % (round_index + 1, self.stress_rounds, name))
 
 
 if __name__ == '__main__':

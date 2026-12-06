@@ -541,7 +541,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> > &stack, const CScript &
                             if (stack.size() < 1)
                                 return set_error(serror, SCRIPT_ERR_UNBALANCED_CONDITIONAL);
                             valtype &vch = stacktop(-1);
-                            if (sigversion == SIGVERSION_WITNESS_V0 && (flags & SCRIPT_VERIFY_MINIMALIF))
+                            if ((sigversion == SIGVERSION_WITNESS_V0 || sigversion == SIGVERSION_WITNESS_V3_PQ) && (flags & SCRIPT_VERIFY_MINIMALIF))
                             {
                                 if (vch.size() > 1)
                                     return set_error(serror, SCRIPT_ERR_MINIMALIF);
@@ -1423,6 +1423,12 @@ bool TransactionSignatureChecker::VerifySignature(const std::vector<unsigned cha
     return pubkey.Verify(sighash, vchSig);
 }
 
+bool TransactionSignatureChecker::VerifyPQSignature(const unsigned char* pSig, const unsigned char* pPubKey, const uint256& sighash) const
+{
+    return mldsa::Verify(pSig, mldsa::SIGNATURE_BYTES, sighash.begin(), 32,
+                         pqSignatureContext.data(), pqSignatureContext.size(), pPubKey);
+}
+
 bool TransactionSignatureChecker::CheckSig(const std::vector<unsigned char> &vchSigIn, const std::vector<unsigned char> &vchPubKey, const CScript &scriptCode, SigVersion sigversion) const
 {
     // RIP-25: ML-DSA-44 signature verification for witness v2
@@ -1441,10 +1447,7 @@ bool TransactionSignatureChecker::CheckSig(const std::vector<unsigned char> &vch
         uint256 sighash = SignatureHash(scriptCode, *txTo, nIn, SIGHASH_ALL, amount, SIGVERSION_WITNESS_V2_PQ, this->txdata);
 
         // Verify ML-DSA-44 signature
-        return mldsa::Verify(vchSigIn.data(), vchSigIn.size(),
-                             sighash.begin(), 32,
-                             pqSignatureContext.data(), pqSignatureContext.size(),
-                             vchPubKey.data());
+        return VerifyPQSignature(vchSigIn.data(), vchPubKey.data(), sighash);
     }
 
     // RIP-25 witness v3: ML-DSA-44 signature checked inside a script. The
@@ -1459,10 +1462,7 @@ bool TransactionSignatureChecker::CheckSig(const std::vector<unsigned char> &vch
             return false;
         const int nHashType = vchSigIn.back();
         uint256 sighash = SignatureHash(scriptCode, *txTo, nIn, nHashType, amount, SIGVERSION_WITNESS_V3_PQ, this->txdata);
-        return mldsa::Verify(vchSigIn.data(), mldsa::SIGNATURE_BYTES,
-                             sighash.begin(), 32,
-                             pqSignatureContext.data(), pqSignatureContext.size(),
-                             vchPubKey.data());
+        return VerifyPQSignature(vchSigIn.data(), vchPubKey.data(), sighash);
     }
 
     CPubKey pubkey(vchPubKey);
@@ -1851,6 +1851,10 @@ bool VerifyScript(const CScript &scriptSig, const CScript &scriptPubKey, const C
                     // reintroduce malleability.
                     return set_error(serror, SCRIPT_ERR_WITNESS_MALLEATED_P2SH);
                 }
+                // RIP-25: owner authorization only recognizes native P2AH. A wrapped
+                // one would be a bare hashlock on a preimage that is public after any spend.
+                if (witnessversion == 4 && (flags & SCRIPT_VERIFY_ASSETAUTH_V4))
+                    return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
                 if (!VerifyWitnessProgram(*witness, witnessversion, witnessprogram, flags, checker, serror))
                 {
                     return false;

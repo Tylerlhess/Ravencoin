@@ -705,7 +705,8 @@ static Stacks CombineSignatures(const CScript& scriptPubKey, const BaseSignature
         return result;
     }
     case TX_ASSET_AUTH:
-        if (sigs1.script.empty() || sigs1.script[0].empty())
+        // Native witness-v4: the preimage is the only witness item
+        if (sigs1.witness.empty() || sigs1.witness[0].empty())
             return sigs2;
         return sigs1;
 

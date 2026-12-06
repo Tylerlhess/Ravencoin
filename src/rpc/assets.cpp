@@ -55,7 +55,7 @@ void CheckRestrictedAssetTransferInputs(const CWalletTx& transaction, const std:
 
 
                     if (IsAssetNameAnRestricted(data.assetName)) {
-                        if (passets->CheckForAssetSpendRestriction(data.assetName, data.destination,
+                        if (passets->CheckForAssetSpendRestriction(data.assetName, AssetRestrictionDestination(coin.out.scriptPubKey, data.destination),
                                                                    AreAssetAuthDeployed())) {
                             throw JSONRPCError(RPC_INVALID_PARAMETER, std::string(
                                     _("Restricted asset transfer from address that has been frozen")));
@@ -790,6 +790,11 @@ UniValue listassetbalancesbyaddress(const JSONRPCRequest& request)
 
     std::string address = request.params[0].get_str();
     CTxDestination destination = DecodeDestination(address);
+    // Assets held by a P2AH are recorded under the 20-byte holder ID
+    if (const CAssetAuthID* p2ah = boost::get<CAssetAuthID>(&destination)) {
+        destination = CKeyID(Hash160(p2ah->begin(), p2ah->end()));
+        address = EncodeDestination(destination);
+    }
     if (!IsValidDestination(destination)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + address);
     }
@@ -2639,7 +2644,7 @@ UniValue issuerestrictedasset(const JSONRPCRequest& request)
     std::string strError = "";
     if (!ContextualCheckVerifierString(
             passets, verifierStripped,
-            isPQAssetDestination ? EncodeDestination(classicalKey) : to_address,
+            isPQAssetDestination && !boost::get<CAssetAuthID>(&destination) ? EncodeDestination(classicalKey) : to_address,
             strError))
         throw JSONRPCError(RPC_INVALID_PARAMETER, strError);
 

@@ -5,6 +5,7 @@
 // RIP-25 witness v3: post-quantum script hash. The witness script runs with
 // SIGVERSION_WITNESS_V3_PQ, where CHECK(MULTI)SIG verifies ML-DSA-44.
 
+#include "assets/assets.h"
 #include "base58.h"
 #include "chainparams.h"
 #include "consensus/consensus.h"
@@ -17,11 +18,14 @@
 #include "policy/policy.h"
 #include "pqkey.h"
 #include "primitives/transaction.h"
+#include "random.h"
 #include "script/interpreter.h"
 #include "script/script_error.h"
 #include "script/sign.h"
 #include "script/standard.h"
+#include "streams.h"
 #include "test/test_raven.h"
+#include "utiltime.h"
 
 #include <boost/test/unit_test.hpp>
 
@@ -468,6 +472,221 @@ BOOST_AUTO_TEST_CASE(protected_recipient_decoding)
     BOOST_CHECK(!DecodeProtectedAssetDestination(holderID + "|" + holderID, id, decoded, nVersion));
     BOOST_CHECK(!DecodeProtectedAssetDestination(holderID + "|" + EncodeDestination(CAssetAuthID(program)), id, decoded, nVersion));
     BOOST_CHECK(!DecodeProtectedAssetDestination("", id, decoded, nVersion));
+}
+
+BOOST_AUTO_TEST_CASE(wrapped_p2ah_refused)
+{
+    // A P2AH inside P2SH would be a hashlock on a public preimage, with no owner rule
+    const std::vector<unsigned char> preimage(40, 7);
+    uint256 program;
+    CSHA256().Write(preimage.data(), preimage.size()).Finalize(program.begin());
+    const CScript redeem = CScript() << OP_4 << ToByteVector(program);
+
+    CMutableTransaction funding;
+    funding.vout.emplace_back(AMOUNT, GetScriptForDestination(CScriptID(redeem)));
+    const CTransaction fundingTx(funding);
+    CMutableTransaction spend;
+    spend.vin.emplace_back(COutPoint(fundingTx.GetHash(), 0), CScript() << ToByteVector(redeem));
+    spend.vout.emplace_back(AMOUNT - 1000, CScript() << OP_TRUE);
+    spend.vin[0].scriptWitness.stack = {preimage};
+    const CTransaction tx(spend);
+
+    ScriptError error;
+    BOOST_CHECK(!VerifyScript(tx.vin[0].scriptSig, fundingTx.vout[0].scriptPubKey, &tx.vin[0].scriptWitness,
+                              ACTIVE_FLAGS | SCRIPT_VERIFY_ASSETAUTH_V4,
+                              TransactionSignatureChecker(&tx, 0, AMOUNT, Context()), &error));
+    BOOST_CHECK_EQUAL(error, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+}
+
+BOOST_AUTO_TEST_CASE(require_sighash_all_refuses_narrow_signatures)
+{
+    // The flag that consensus sets on anchors for assets held at the script
+    const CPQKey key = NewKey();
+    const CScript ws = CScript() << PubBytes(key) << OP_CHECKSIG;
+    const std::vector<int> narrow = {SIGHASH_NONE, SIGHASH_SINGLE, SIGHASH_ALL | SIGHASH_ANYONECANPAY,
+                                     SIGHASH_NONE | SIGHASH_ANYONECANPAY, SIGHASH_SINGLE | SIGHASH_ANYONECANPAY};
+    for (int nHashType : narrow) {
+        Spend s = MakeSpend(ws);
+        SetWitness(s, {SignV3(key, s.tx, ws, nHashType)}, ws);
+        ScriptError error;
+        BOOST_CHECK(Verify(s, ACTIVE_FLAGS, error));
+        BOOST_CHECK(!Verify(s, ACTIVE_FLAGS | SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL, error));
+        BOOST_CHECK_EQUAL(error, SCRIPT_ERR_SIG_HASHTYPE);
+    }
+    Spend s = MakeSpend(ws);
+    SetWitness(s, {SignV3(key, s.tx, ws, SIGHASH_ALL)}, ws);
+    ScriptError error;
+    BOOST_CHECK(Verify(s, ACTIVE_FLAGS | SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL, error));
+}
+
+namespace {
+
+//! Corrupt a byte string in a way that reaches past simple length checks
+std::vector<unsigned char> Mutate(std::vector<unsigned char> data, FastRandomContext& rng)
+{
+    const int edits = 1 + rng.randrange(4);
+    for (int i = 0; i < edits; ++i) {
+        const size_t position = data.empty() ? 0 : rng.randrange(data.size());
+        switch (rng.randrange(5)) {
+        case 0:
+            if (!data.empty())
+                data[position] ^= static_cast<unsigned char>(1 << rng.randrange(8));
+            break;
+        case 1:
+            if (!data.empty())
+                data[position] = static_cast<unsigned char>(rng.randrange(256));
+            break;
+        case 2:
+            if (!data.empty())
+                data.erase(data.begin() + position);
+            break;
+        case 3:
+            data.insert(data.begin() + position, static_cast<unsigned char>(rng.randrange(256)));
+            break;
+        default:
+            data.resize(position);
+            break;
+        }
+    }
+    return data;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(protected_script_parser_invariants)
+{
+    // Whatever bytes arrive, an accepted protected script has a known version and a
+    // holder ID that commits to its program.
+    FastRandomContext rng(uint256S("01"));
+    uint256 program = uint256S("abcdef");
+    size_t accepted = 0;
+    for (int version : {2, 3, 4}) {
+        CScript legacy = GetScriptForDestination(CKeyID(Hash160(program.begin(), program.end())));
+        CAssetTransfer("ROOT", COIN).ConstructTransaction(legacy);
+        CScript valid;
+        BOOST_REQUIRE(BuildPQOnlyAssetScript(legacy, program, valid, version));
+        uint256 parsed;
+        int nParsed = 0;
+        BOOST_REQUIRE(GetPQAssetProgramVersion(valid, parsed, nParsed));
+        BOOST_CHECK_EQUAL(nParsed, version);
+        BOOST_CHECK(parsed == program);
+        for (int i = 0; i < 40000; ++i) {
+            const std::vector<unsigned char> bytes = Mutate(std::vector<unsigned char>(valid.begin(), valid.end()), rng);
+            const CScript mutated(bytes.begin(), bytes.end());
+            if (!GetPQAssetProgramVersion(mutated, parsed, nParsed) || mutated[0] != OP_1)
+                continue;
+            ++accepted;
+            BOOST_REQUIRE(nParsed == 2 || nParsed == 3 || nParsed == 4);
+            const uint160 holder(std::vector<unsigned char>(mutated.begin() + 3, mutated.begin() + 23));
+            BOOST_REQUIRE(holder == Hash160(parsed.begin(), parsed.end()));
+        }
+    }
+    BOOST_TEST_MESSAGE("mutated protected scripts accepted: " << accepted);
+}
+
+BOOST_AUTO_TEST_CASE(preimage_parser_invariants)
+{
+    // An accepted preimage is canonical: it re-serializes to exactly the bytes given, and
+    // its rules hold. Otherwise two encodings could commit to the same authorization.
+    FastRandomContext rng(uint256S("02"));
+    const CAssetAuthPreimage valid(2, {"AAA!", "BBB!", "CCC/DDD!"});
+    CDataStream stream(SER_NETWORK, PROTOCOL_VERSION);
+    stream << valid;
+    const std::vector<unsigned char> good(stream.begin(), stream.end());
+    size_t accepted = 0;
+    for (int i = 0; i < 200000; ++i) {
+        const std::vector<unsigned char> bytes = Mutate(good, rng);
+        CAssetAuthPreimage parsed;
+        std::string error;
+        const bool strict = AssetAuthPreimageStrictFromRaw(bytes, parsed, error);
+        const CScript scriptSig = CScript() << bytes;
+        CAssetAuthPreimage fromSig;
+        if (!bytes.empty())
+            BOOST_REQUIRE_EQUAL(AssetAuthPreimageFromScriptSig(scriptSig, fromSig), strict);
+        if (!strict)
+            continue;
+        ++accepted;
+        CDataStream again(SER_NETWORK, PROTOCOL_VERSION);
+        again << parsed;
+        BOOST_REQUIRE(std::vector<unsigned char>(again.begin(), again.end()) == bytes);
+        BOOST_REQUIRE(parsed.nRequired >= 1 && parsed.nRequired <= parsed.vOwnerAssetNames.size());
+        BOOST_REQUIRE(parsed.vOwnerAssetNames.size() <= MAX_ASSET_AUTH_NAMES);
+        for (size_t n = 1; n < parsed.vOwnerAssetNames.size(); ++n)
+            BOOST_REQUIRE(parsed.vOwnerAssetNames[n - 1] < parsed.vOwnerAssetNames[n]);
+    }
+    BOOST_TEST_MESSAGE("mutated preimages accepted: " << accepted);
+
+    // A correct preimage is refused unless it's a minimal push: the scriptSig isn't signed,
+    // so a miner could otherwise change the txid.
+    CAssetAuthPreimage parsed;
+    BOOST_CHECK(AssetAuthPreimageFromScriptSig(CScript() << good, parsed));
+    std::vector<unsigned char> raw1 = {OP_PUSHDATA1, static_cast<unsigned char>(good.size())};
+    raw1.insert(raw1.end(), good.begin(), good.end());
+    const CScript pushdata1(raw1.begin(), raw1.end());
+    BOOST_CHECK(!AssetAuthPreimageFromScriptSig(pushdata1, parsed));
+    std::vector<unsigned char> raw2 = {OP_PUSHDATA2, static_cast<unsigned char>(good.size()), 0};
+    raw2.insert(raw2.end(), good.begin(), good.end());
+    const CScript pushdata2(raw2.begin(), raw2.end());
+    BOOST_CHECK(!AssetAuthPreimageFromScriptSig(pushdata2, parsed));
+    BOOST_CHECK(!AssetAuthPreimageFromScriptSig(CScript() << good << good, parsed));
+    BOOST_CHECK(!AssetAuthPreimageFromScriptSig(CScript(), parsed));
+}
+
+BOOST_AUTO_TEST_CASE(witness_v3_template_and_interpreter_robustness)
+{
+    // Corrupted witness scripts and items must fail cleanly, never crash or verify.
+    FastRandomContext rng(uint256S("03"));
+    const CPQKey key = NewKey();
+    const CScript ws = MultisigScript(1, {key});
+    Spend base = MakeSpend(ws);
+    const std::vector<unsigned char> sig = SignV3(key, base.tx, ws);
+    const std::vector<unsigned char> wsBytes(ws.begin(), ws.end());
+    int nRequired = 0;
+    bool fSingle = false;
+    std::vector<std::vector<unsigned char>> keys;
+    for (int i = 0; i < 3000; ++i) {
+        const std::vector<unsigned char> mutatedScript = Mutate(wsBytes, rng);
+        ParsePQScriptTemplate(CScript(mutatedScript.begin(), mutatedScript.end()), nRequired, keys, fSingle);
+        Spend s = base;
+        s.tx.vin[0].scriptWitness.stack = {std::vector<unsigned char>(), Mutate(sig, rng), wsBytes};
+        ScriptError error;
+        const bool ok = Verify(s, ACTIVE_FLAGS, error);
+        const std::vector<unsigned char> used(s.tx.vin[0].scriptWitness.stack[1]);
+        BOOST_REQUIRE(!ok || used == sig);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(worst_case_verification_cost_is_measured)
+{
+    // The most expensive standard-bypassing v3 script: one reused signature checked over
+    // and over. Consensus allows MAX_BLOCK_SIGOPS_COST / PQ_WITNESS_V2_SIGOPS_COST checks in
+    // a block. This reports the single-thread time for that many, uncached, on this machine.
+    const CPQKey key = NewKey();
+    CScript ws;
+    ws << PubBytes(key);
+    const int nChecks = 100;
+    for (int i = 0; i < nChecks; ++i)
+        ws << OP_2DUP << OP_CHECKSIGVERIFY;
+    ws << OP_2DROP << OP_TRUE;
+    BOOST_REQUIRE_LE(ws.size(), static_cast<size_t>(MAX_PQ_WITNESS_SCRIPT_SIZE));
+    Spend s = MakeSpend(ws);
+    SetWitness(s, {SignV3(key, s.tx, ws, SIGHASH_NONE | SIGHASH_ANYONECANPAY)}, ws);
+
+    const CTransaction tx(s.tx);
+    const int64_t start = GetTimeMicros();
+    ScriptError error;
+    BOOST_CHECK(VerifyScript(tx.vin[0].scriptSig, s.funding.vout[0].scriptPubKey, &tx.vin[0].scriptWitness,
+                             ACTIVE_FLAGS & ~SCRIPT_VERIFY_NULLFAIL,
+                             TransactionSignatureChecker(&tx, 0, AMOUNT, Context()), &error));
+    const int64_t elapsed = GetTimeMicros() - start;
+    const int64_t perBlock = MAX_BLOCK_SIGOPS_COST / PQ_WITNESS_V2_SIGOPS_COST;
+    const double seconds = elapsed * (static_cast<double>(perBlock) / nChecks) / 1e6;
+    BOOST_TEST_MESSAGE("v3 worst case: " << nChecks << " checks in " << elapsed << "us; " << perBlock
+                       << " checks would take " << seconds << "s on one thread");
+    // The cost accounting has to charge what actually runs
+    BOOST_CHECK_EQUAL(CountWitnessSigOps(tx.vin[0].scriptSig, s.funding.vout[0].scriptPubKey,
+                                         &tx.vin[0].scriptWitness, ACTIVE_FLAGS),
+                      nChecks * PQ_WITNESS_V2_SIGOPS_COST);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

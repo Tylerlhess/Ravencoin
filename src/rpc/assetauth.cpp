@@ -541,8 +541,10 @@ UniValue listassetauthutxos(const JSONRPCRequest& request)
         if (wtx.IsCoinBase() && wtx.GetBlocksToMaturity() > 0)
             continue;
 
+        // A rejected transaction stays in the wallet as abandoned, at depth 0, but its
+        // outputs don't exist.
         int nDepth = wtx.GetDepthInMainChain();
-        if (nDepth < 0)
+        if (nDepth < 0 || wtx.isAbandoned())
             continue;
 
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
@@ -677,7 +679,7 @@ static std::vector<P2AHOwnerCandidate> CollectP2AHOwnerCandidates(CWallet* pwall
         const CWalletTx& wtx = entry.second;
         if (wtx.IsCoinBase() && wtx.GetBlocksToMaturity() > 0)
             continue;
-        if (wtx.GetDepthInMainChain() < 0)
+        if (wtx.GetDepthInMainChain() < 0 || wtx.isAbandoned())
             continue;
 
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
@@ -1070,7 +1072,7 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         const CWalletTx& wtx = entry.second;
         if (wtx.IsCoinBase() && wtx.GetBlocksToMaturity() > 0)
             continue;
-        if (wtx.GetDepthInMainChain() < 0)
+        if (wtx.GetDepthInMainChain() < 0 || wtx.isAbandoned())
             continue;
 
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {

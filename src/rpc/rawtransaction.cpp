@@ -2156,6 +2156,12 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
                                    "P2AH (pay-to-asset-hash) authorizers require SIGHASH_ALL signatures");
         }
     }
+    if (nHashType != SIGHASH_ALL) {
+        std::vector<uint8_t> vAnchors;
+        if (MarkPQAnchorsNeedingSighashAll(txSighash, view, vAnchors))
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                               "Anchors for assets held at a PQ script require SIGHASH_ALL signatures");
+    }
     /** RVN END */
 
     // Script verification errors
@@ -2198,6 +2204,8 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
         unsigned int nCompleteFlags = scriptVerifyFlags;
         if (fNeedsOwnerRules && IsAssetAuthAuthorizerCoin(coin))
             nCompleteFlags |= SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL;
+        if (prevPubKey.IsPayToAssetAuthHash())
+            nCompleteFlags |= SCRIPT_VERIFY_ASSETAUTH_V4;
         if (!VerifyScript(
                 txin.scriptSig, prevPubKey, &txin.scriptWitness,
                 nCompleteFlags,

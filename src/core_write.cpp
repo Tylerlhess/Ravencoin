@@ -327,6 +327,21 @@ void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry,
                     p.pushKV("owner_assets", assets);
                     p.pushKV("hash", preimage.GetHash().GetHex());
                     in.pushKV("assetAuthPreimage", p);
+                } else if (txin.scriptWitness.stack.size() == 1) {
+                    // Native witness-v4 P2AH keeps the preimage as its only witness item
+                    std::string strIgnored;
+                    const std::vector<unsigned char> vchItem(txin.scriptWitness.stack[0]);
+                    if (AssetAuthPreimageStrictFromRaw(vchItem, preimage, strIgnored)) {
+                        UniValue p(UniValue::VOBJ);
+                        p.pushKV("nrequired", preimage.nRequired);
+                        p.pushKV("total", (int)preimage.vOwnerAssetNames.size());
+                        UniValue assets(UniValue::VARR);
+                        for (const std::string& name : preimage.vOwnerAssetNames)
+                            assets.push_back(name);
+                        p.pushKV("owner_assets", assets);
+                        p.pushKV("hash", preimage.GetHash().GetHex());
+                        in.pushKV("assetAuthPreimage", p);
+                    }
                 }
             }
             /** RVN END */

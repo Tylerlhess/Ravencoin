@@ -519,6 +519,19 @@ bool CheckTxAssetAuthInputs(const CTransaction& tx, const CCoinsViewCache& input
 
 //! True when a native (witness-v4) P2AH input or a P2AH-held asset input is spent.
 bool AssetAuthSpendNeedsOwnerRules(const CTransaction& tx, const CCoinsViewCache& inputs, bool fAssetAuthDeployed);
+/** Assets at a PQ script carry no signature of their own, so the matching
+ *  witness-v3 anchor is their only authorization. Marks each such anchor, which
+ *  must sign exact SIGHASH_ALL; a narrower signature would let anyone add the
+ *  asset inputs. Returns whether any input was marked. */
+bool MarkPQAnchorsNeedingSighashAll(const CTransaction& tx, const CCoinsViewCache& inputs, std::vector<uint8_t>& vMarked);
+/** The identity restrictions and qualifiers apply to for an asset output. An
+ *  asset held by a P2AH uses its full 32-byte identity, which is what typed
+ *  tags and freezes are recorded under. Others use the given holder. */
+CTxDestination AssetRestrictionDestination(const CScript& assetScript, const CTxDestination& holder);
+std::string AssetRestrictionAddress(const CScript& assetScript, const std::string& holderAddress);
+/** The same, for a holder found only as an address: maps it to the P2AH identity
+ *  when an asset output of the transaction is held by that P2AH. */
+std::string AssetRestrictionAddressInTx(const CTransaction& tx, const std::string& holderAddress);
 //! True when this coin is a witness-v3 PQ script output: its signatures must be SIGHASH_ALL in a P2AH spend.
 bool IsAssetAuthAuthorizerCoin(const Coin& coin);
 

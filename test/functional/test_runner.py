@@ -121,6 +121,7 @@ BASE_SCRIPTS= [
     'feature_assetauth_stress.py',
     'feature_pq_script.py',
     'feature_p2ah_chains.py',
+    'feature_rip25_attacks.py',
     'feature_messaging.py',
     'wallet_messaging_multiwallet.py',
     'feature_assets_reorg.py',

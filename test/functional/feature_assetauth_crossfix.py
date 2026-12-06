@@ -1,33 +1,70 @@
 #!/usr/bin/env python3
 # Cross-validation fix regressions (F-02, F-03, F-05, F-08)
+#
+# RIP-25 model: P2AH is native witness v4, assets go to protected destinations
+# and authorization must root at a protected owner token at a PQ key or script.
 import json
 from test_framework.test_framework import RavenTestFramework
-from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.util import assert_equal, assert_raises_rpc_error, connect_nodes, sync_blocks, sync_mempools
+
+ACTIVATION_ARGS = ['-assetindex', '-addressindex', '-spentindex', '-fallbackfee=0.0001',
+                   '-vbparams=pq_assets:0:999999999999']
 
 
 class CrossFixTest(RavenTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 2
-        self.extra_args = [['-assetindex', '-addressindex', '-spentindex', '-fallbackfee=0.0001'],
-                           ['-assetindex', '-addressindex', '-spentindex', '-fallbackfee=0.0001']]
+        self.extra_args = [ACTIVATION_ARGS] * 2
+        self.holders = {}
+
+    def mine(self, count=1):
+        self.nodes[0].generate(count)
+        self.sync_all()
+
+    def issue_root(self, name, quantity=10):
+        """Issue an asset whose owner token sits at a PQ key of node 0."""
+        holder = self.nodes[0].getnewpqassetaddress()
+        self.nodes[0].issue(name, quantity, holder)
+        self.mine()
+        self.holders[name] = holder
+        self.holders[name + '!'] = holder
+        return holder
+
+    def fund_anchors(self, *assets):
+        """Fund PQ holder anchors in one transaction, right before use: ordinary
+        sends can spend anchors."""
+        self.nodes[0].sendmany('', {self.holders[asset].split('|')[1]: 2 for asset in assets})
+        self.mine()
 
     def activate(self):
         n0 = self.nodes[0]
-        n0.generate(432)
+        n0.generate(870)
         self.sync_all()
         info = n0.getblockchaininfo()
         assert_equal("active", info['bip9_softforks']['assets']['status'])
         assert_equal("active", info['bip9_softforks']['assetauth']['status'])
+        assert_equal("active", info['bip9_softforks']['pq_assets']['status'])
         n0.sendtoaddress(self.nodes[1].getnewaddress(), 6000)
         n0.generate(10)
         self.sync_all()
 
+    def p2ah_payment(self, node, p2ah, amount):
+        """A signed raw payment to a P2AH, from one mature coin."""
+        coin = [u for u in node.listunspent() if u['amount'] > amount + 1][0]
+        raw = node.createrawtransaction(
+            [{'txid': coin['txid'], 'vout': coin['vout']}],
+            {p2ah: amount, node.getnewaddress(): float(coin['amount']) - amount - 0.1})
+        signed = node.signrawtransaction(raw)
+        assert_equal(signed['complete'], True)
+        return signed['hex']
+
     # ------------------------------------------------------------------
     # F-01/F-02 combined: deep invalidation below the deployment windows must
-    # yield old-node parity (P2AH outputs accepted again), the verdict must be
-    # identical across process restart (no sticky history), and reconsidering
-    # must restore enforcement.
+    # give the pre-activation verdict, that verdict must be identical across
+    # process restart (no sticky history), and reconsidering must restore
+    # enforcement. Pre-activation a P2AH output is refused by policy
+    # (premature-assetauth): native witness v4 needs the PQ asset rules.
     def t_activation_determinism(self):
         # Single-node scope: propagation noise is irrelevant to the
         # history-dependence assertion being made here.
@@ -36,78 +73,70 @@ class CrossFixTest(RavenTestFramework):
 
         n0.sendtoaddress(p2ah, 0.5)
         blk_active_era = n0.generate(1)[0]
-        import test_framework.util as _u
-        _u.sync_blocks(self.nodes)
+        sync_blocks(self.nodes)
+        # Accepted while the rules are active
+        assert_equal(len(n0.listassetauthutxos(p2ah)), 1)
 
         # detach the peer so propagation cannot interfere with the
         # history-dependence experiment
         n0.setnetworkactive(False)
         n0.invalidateblock(n0.getblockhash(201))
-        st_inv = n0.getblockchaininfo()['bip9_softforks']['assetauth']['status']
-        acc_inv, err_inv = None, None
-        try:
-            tx = n0.sendtoaddress(p2ah, 0.25)
-            acc_inv = tx in n0.getrawmempool()
-        except Exception as e:
-            err_inv = str(e)[:80]
+        n0.clearmempool()
+        info = n0.getblockchaininfo()['bip9_softforks']
+        st_inv = info['assetauth']['status']
+        assert st_inv != "active", "still active at height %d" % n0.getblockcount()
+        assert info['pq_assets']['status'] != "active"
+        assert_raises_rpc_error(-26, "premature-assetauth", n0.sendrawtransaction, self.p2ah_payment(n0, p2ah, 0.25))
 
         self.stop_node(0)
-        self.start_node(0)
+        self.start_node(0, ACTIVATION_ARGS)
         info = self.nodes[0].getassetauthinfo(p2ah)
         assert info.get('known'), "canonical stored preimage lost after restart (F-07 compat)"
-        acc_re, err_re = None, None
-        try:
-            tx2 = self.nodes[0].sendtoaddress(p2ah, 0.125)
-            acc_re = tx2 in self.nodes[0].getrawmempool()
-        except Exception as e:
-            err_re = str(e)[:80]
-
-        assert acc_inv == acc_re, "history-dependent acceptance (%s/%s vs %s/%s)" % (
-            acc_inv, err_inv, acc_re, err_re)
+        # Same height, same verdict after the restart
+        assert_equal(self.nodes[0].getblockcount(), 200)
+        assert_equal(self.nodes[0].getblockchaininfo()['bip9_softforks']['assetauth']['status'], st_inv)
+        assert_raises_rpc_error(-26, "premature-assetauth", self.nodes[0].sendrawtransaction,
+                                self.p2ah_payment(self.nodes[0], p2ah, 0.125))
 
         # Restore active era, then reconnect and let the peer resync.
+        n0 = self.nodes[0]
         n0.reconsiderblock(blk_active_era)
-        print("T-X1DBG post-reconsider n0:", n0.getbestblockhash()[:12], n0.getblockcount(),
-              "n1:", self.nodes[1].getbestblockhash()[:12], self.nodes[1].getblockcount())
         st_back = n0.getblockchaininfo()['bip9_softforks']['assetauth']['status']
         assert_equal("active", st_back)
+        # Enforcement is back: the same kind of payment is accepted again
+        n0.clearmempool()
+        n0.sendrawtransaction(self.p2ah_payment(n0, p2ah, 0.25))
         n0.generate(2)
-        print("T-X1DBG post-generate n0:", n0.getbestblockhash()[:12], n0.getblockcount(),
-              "n1:", self.nodes[1].getbestblockhash()[:12], self.nodes[1].getblockcount())
-        import test_framework.util as _u
         n0.clearmempool()
         self.nodes[1].clearmempool()
         n0.setnetworkactive(True)
-        _u.connect_nodes(self.nodes[0], 1)
-        _u.sync_blocks(self.nodes)
-        print("T-X1DBG final n0:", n0.getbestblockhash()[:12], "n1:", self.nodes[1].getbestblockhash()[:12])
-        _u.sync_mempools(self.nodes)
-        print("T-X1 parity+determinism OK (status=%s accept=%s->%s)" % (st_inv, acc_inv, acc_re))
+        connect_nodes(self.nodes[0], 1)
+        sync_blocks(self.nodes)
+        sync_mempools(self.nodes)
+        print("T-X1 parity+determinism OK (status=%s, refused before and after restart)" % st_inv)
 
     # ------------------------------------------------------------------
     # F-03a: any-m-of-n with satisfied names NOT being a prefix
     def t_any_m_of_n_suffix(self):
         n0, n1 = self.nodes[0], self.nodes[1]
         for name in ("XAA", "XBB", "XCC"):
-            n0.issue(name, 10)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(name)
 
         # move XAA! away so only XBB!/XCC! remain key-held
-        n0.transfer("XAA!", 1, n1.getnewaddress())
-        n0.generate(1)
-        self.sync_all()
+        self.fund_anchors("XAA!")
+        n0.transfer("XAA!", 1, n1.getnewpqassetaddress())
+        self.mine()
 
         p2ah = n0.addassetauthaddress(2, ["XAA!", "XBB!", "XCC!"])['address']  # sorted, 2-of-3
-        n0.issue("XFFF", 100)
-        n0.generate(1)
+        self.issue_root("XFFF", 100)
+        self.fund_anchors("XFFF")
         _t = n0.transfer("XFFF", 12, p2ah)
-        n0.generate(1)
-        self.sync_all()
+        self.mine()
 
-        r = n0.spendassetauth(p2ah, {n1.getnewaddress(): {'transfer': {'XFFF': 3}}})
-        n0.generate(1)
+        self.fund_anchors("XBB!", "XCC!")
+        r = n0.spendassetauth(p2ah, {n1.getnewpqassetaddress(): {'transfer': {'XFFF': 3}}})
         self.sync_all()
+        self.mine()
         assert n0.gettransaction(r['txid'])['confirmations'] >= 1
         moved = set(r['owner_assets_moved'])
         assert moved == {"XBB!", "XCC!"}, "expected suffix owners moved, got %s" % moved
@@ -118,131 +147,127 @@ class CrossFixTest(RavenTestFramework):
     def t_backtracking_shapes(self):
         n0, n1 = self.nodes[0], self.nodes[1]
         for name in ("PQA", "PQB", "CQA", "CQB", "KRA", "KRB", "LKA", "LKB"):
-            n0.issue(name, 10)
-        n0.issue("OVFA", 500)
-        n0.issue("OVFB", 500)
-        n0.generate(1)
-        self.sync_all()
+            self.issue_root(name)
+        self.issue_root("OVFA", 500)
+        self.issue_root("OVFB", 500)
 
         # shape 1: parent pre=[CQA!, CQB!] 1-of-2 with CQA! unavailable, CQB! key-held;
         #          child p2ah Y holds PQB!, target needs [PQA!, PQB!] 2-of-2, PQA! key-held.
         y_pre = n0.addassetauthaddress(1, ["CQA!", "CQB!"])
         t_pre = n0.addassetauthaddress(2, ["PQB!", "PQA!"])
-        n0.transfer("PQA!", 1, n1.getnewaddress()) if False else None
-        n0.transfer("CQA!", 1, n1.getnewaddress())
+        self.fund_anchors("CQA!", "PQB!", "OVFA")
+        n0.transfer("CQA!", 1, n1.getnewpqassetaddress())
+        self.mine()
+        self.fund_anchors("PQB!", "OVFA")
         n0.transfer("PQB!", 1, y_pre['address'])
+        self.mine()
+        self.fund_anchors("OVFA")
         n0.transfer("OVFA", 20, t_pre['address'])
-        n0.generate(1)
-        self.sync_all()
+        self.mine()
 
-        r = n0.spendassetauth(t_pre['address'], {n1.getnewaddress(): {'transfer': {'OVFA': 4}}})
-        n0.generate(1)
+        self.fund_anchors("PQA!", "CQB!")
+        r = n0.spendassetauth(t_pre['address'], {n1.getnewpqassetaddress(): {'transfer': {'OVFA': 4}}})
+        assert_equal(set(r['owner_assets_moved']), {"PQA!", "PQB!", "CQB!"})
         self.sync_all()
+        self.mine()
         assert n0.gettransaction(r['txid'])['confirmations'] >= 1
         print("T-X4 alternative candidate inside parent chain: OK")
 
-        # shape 2: two sibling p2ah links share ONE key-held root KRA!
+        # shape 2: two sibling p2ah links share ONE key-held root.
+        # KRA! sits at x1, which only KRA! itself can authorize (a dead end the
+        # resolver has to back out of), so both links rest on key-held KRB!.
         x1 = n0.addassetauthaddress(1, ["KRA!"])['address']
         x2 = n0.addassetauthaddress(1, ["KRB!", "KRA!"])['address']
         tgt = n0.addassetauthaddress(2, ["LKA!", "LKB!"])['address']
-        n0.transfer("KRA!", 1, x1)   # single KRA! token deposited at x1
-        n0.transfer("LKA!", 1, x2)   # LKB!? only one token each:
-        n0.transfer("LKB!", 1, x2)
-        n0.transfer("OVFB", 20, tgt)
-        n0.generate(1)
-        self.sync_all()
+        for asset, dest, quantity in (("KRA!", x1, 1),    # single KRA! token deposited at x1
+                                      ("LKA!", x2, 1),    # both link tokens at one parent
+                                      ("LKB!", x2, 1),
+                                      ("OVFB", tgt, 20)):
+            self.fund_anchors(asset)
+            n0.transfer(asset, quantity, dest)
+            self.mine()
 
-        r2 = n0.spendassetauth(tgt, {n1.getnewaddress(): {'transfer': {'OVFB': 6}}})
-        n0.generate(1)
+        self.fund_anchors("KRB!")
+        r2 = n0.spendassetauth(tgt, {n1.getnewpqassetaddress(): {'transfer': {'OVFB': 6}}})
+        assert_equal(set(r2['owner_assets_moved']), {"LKA!", "LKB!", "KRB!"})
         self.sync_all()
+        self.mine()
         assert n0.gettransaction(r2['txid'])['confirmations'] >= 1
         print("T-X5 shared-root sibling links: OK")
 
     # ------------------------------------------------------------------
-    # F-05: spent-index consumers render type-3 identities
+    # F-05: spent-index consumers render type-3 identities.
+    # The index key of a P2AH is the Hash160 of its 32-byte program, which has
+    # no address spelling, so inputs show it as a "p2ah-index:" label.
     def t_spent_index_consumers(self):
         n0 = self.nodes[0]
         p2ah = n0.addassetauthaddress(1, ["SIDA!"])['address']
-        n0.issue("SIDA", 50)
-        n0.generate(1)
+        self.issue_root("SIDA", 50)
         fund_rvn = n0.sendtoaddress(p2ah, 1.5)
-        n0.generate(1)
+        blk_fund_rvn = n0.generate(1)[0]
+        self.sync_all()
+        self.fund_anchors("SIDA")
         _t = n0.transfer("SIDA", 7, p2ah)
         blk_fund = n0.generate(1)[0]
         self.sync_all()
+        # The held form carries the same id: OP_1 OP_4 <Hash160 of the program>
+        held = [out['scriptPubKey']['hex'] for out in n0.getrawtransaction(_t[0], True)['vout']
+                if out['scriptPubKey']['hex'].startswith('5154')]
+        assert_equal(len(held), 1)
+        index_label = 'p2ah-index:' + bytes.fromhex(held[0][6:46])[::-1].hex()
 
-        spend = n0.spendassetauth(p2ah, {self.nodes[1].getnewaddress(): {'transfer': {'SIDA': 2}}})
+        self.fund_anchors("SIDA!")
+        spend = n0.spendassetauth(p2ah, {self.nodes[1].getnewpqassetaddress(): {'transfer': {'SIDA': 2}}})
         blk_spend = n0.generate(1)[0]
         self.sync_all()
 
-        deltas_fund = n0.getblockdeltas(blk_fund)
+        deltas_fund = n0.getblockdeltas(blk_fund_rvn)
         out_addrs = [d.get('address') for tx in deltas_fund['deltas'] for d in tx['outputs']]
         assert p2ah in out_addrs, "P2AH receive missing from block outputs: %s" % out_addrs
 
         deltas_spend = n0.getblockdeltas(blk_spend)
         in_addrs = [d.get('address') for tx in deltas_spend['deltas'] for d in tx['inputs']]
-        assert p2ah in in_addrs, "P2AH spend input missing from getblockdeltas inputs: %s" % in_addrs
+        assert index_label in in_addrs, "P2AH spend input missing from getblockdeltas inputs: %s" % in_addrs
 
         raw = n0.getrawtransaction(spend['txid'], 1)
         vin_addr = [v.get('address') for v in raw['vin']]
-        assert p2ah in vin_addr, "expanded raw vin lacks P2AH address: %s" % vin_addr
+        assert index_label in vin_addr, "expanded raw vin lacks P2AH identity: %s" % vin_addr
         print("T-X6 spent-index consumers (vin address / blockdeltas): OK")
 
     # ------------------------------------------------------------------
-    # F-08: signer refuses non-ALL sighash for P2AH-mixed transactions
+    # F-08: signer refuses non-ALL sighash for an authorizer of a P2AH spend.
+    # v2 PQ keys always sign SIGHASH_ALL, so the authorizer whose sighash is a
+    # choice is a v3 PQ script root.
     def t_signer_sighash_gate(self):
         n0, n1 = self.nodes[0], self.nodes[1]
         p2ah = n0.addassetauthaddress(1, ["SGW!"])['address']
-        n0.issue("SGW", 30)
-        n0.generate(1)
+        script = n0.addpqmultisigaddress(1, [n0.getnewpqaddress()])
+        n0.issue("SGW", 30, script['asset_destination'])
+        self.mine()
+        n0.sendtoaddress(script['address'], 5)
+        self.mine()
         n0.transfer("SGW", 8, p2ah)
-        n0.generate(1)
-        self.sync_all()
+        self.mine()
+        funding = n0.sendtoaddress(script['address'], 5)
+        self.mine()
 
-        utxo = [u for u in n0.listassetauthutxos(p2ah) if 'asset' in u][0]
-        normal_out = None
-        for u in n0.listunspent():
-            if float(u['amount']) > 1:
-                normal_out = u
-                break
-        assert normal_out
-
-        # locate the three inputs
+        # locate the three inputs: the P2AH-held asset, the owner token and its v3 anchor
         p2ah_utxo = [u for u in n0.listassetauthutxos(p2ah) if 'asset' in u][0]
         owner_out = n0.listmyassets("SGW!", True)["SGW!"]["outpoints"][0]
-        rvn_utxo = None
-        for u in n0.listunspent():
-            if float(u['amount']) > 1:
-                rvn_utxo = u
-                break
-        assert rvn_utxo
+        anchor = n0.listunspent(1, 9999999, [script['address']])[0]
 
-        raw_fund = n0.getrawtransaction(p2ah_utxo['txid'], 1)
-        p2ah_script_hex = raw_fund['vout'][p2ah_utxo['vout']]['scriptPubKey']['hex']
-
-        raw_owner = n0.getrawtransaction(owner_out['txid'], 1)
-        owner_spk = raw_owner['vout'][owner_out['vout']]['scriptPubKey']['hex']
-
-        dest = n1.getnewaddress()
-        dest2 = n0.getnewaddress()
+        dest = n1.getnewpqassetaddress()
+        change_amt = round(float(anchor['amount']) - 0.5, 8)
+        assert change_amt > 0
         inputs = [
             {"txid": p2ah_utxo['txid'], "vout": p2ah_utxo['vout']},
             {"txid": owner_out['txid'], "vout": owner_out['vout']},
-            {"txid": rvn_utxo['txid'], "vout": int(rvn_utxo['vout'])},
+            {"txid": anchor['txid'], "vout": int(anchor['vout'])},
         ]
         outputs = {
             dest: {"transfer": {"SGW": 8}},
-            dest2: {"transfer": {"SGW!": 1}},
-            dest2: 0.5,
-        }
-        # dict keys collide on dest2; use distinct recipients
-        change_addr = n0.getnewaddress()
-        change_amt = round(float(rvn_utxo['amount']) - 0.5 - 0.01, 8)
-        assert change_amt > 0
-        outputs = {
-            dest: {"transfer": {"SGW": 8}},
-            dest2: {"transfer": {"SGW!": 1}},
-            change_addr: change_amt,
+            script['asset_destination']: {"transfer": {"SGW!": 1}},
+            script['address']: change_amt,
         }
         raw_unsigned = n0.createrawtransaction(inputs, outputs)
 
@@ -250,33 +275,26 @@ class CrossFixTest(RavenTestFramework):
         assert preimage_info.get('known')
         preimage_hex = preimage_info['preimage']
 
+        raw_fund = n0.getrawtransaction(p2ah_utxo['txid'], 1)
         prevtxs = [
             {"txid": p2ah_utxo['txid'], "vout": p2ah_utxo['vout'],
-             "scriptPubKey": p2ah_script_hex,
+             "scriptPubKey": raw_fund['vout'][p2ah_utxo['vout']]['scriptPubKey']['hex'],
              "amount": float(raw_fund['vout'][p2ah_utxo['vout']]['value']),
              "assetAuthPreimage": preimage_hex},
-            {"txid": owner_out['txid'], "vout": owner_out['vout'],
-             "scriptPubKey": owner_spk},
-            {"txid": rvn_utxo['txid'], "vout": int(rvn_utxo['vout']),
-             "scriptPubKey": rvn_utxo['scriptPubKey']},
         ]
 
-        # non-ALL sighash must now be refused outright (F-08 gate)
-        try:
-            res = n0.signrawtransaction(raw_unsigned, prevtxs, None, "NONE")
-            assert not res.get('complete'), "signer accepted non-ALL sighash on P2AH-mixed tx"
-            print("T-X7 fallback path complete=false:", json.dumps(res.get('errors', []))[:120])
-        except Exception as e:
-            msg = str(e)
-            assert "SIGHASH_ALL" in msg, "unexpected signer error: %s" % msg
+        # non-ALL sighash must be refused outright (F-08 gate)
+        for sighash in ("NONE", "SINGLE", "ALL|ANYONECANPAY"):
+            assert_raises_rpc_error(-8, "SIGHASH_ALL", n0.signrawtransaction, raw_unsigned, prevtxs, None, sighash)
 
         # ALL completes and is accepted by consensus end-to-end
         res_all = n0.signrawtransaction(raw_unsigned, prevtxs, None, "ALL")
         assert res_all['complete'], res_all.get('errors')
         sent = n0.sendrawtransaction(res_all['hex'])
-        n0.generate(1)
         self.sync_all()
-        assert n0.gettransaction(sent)['confirmations'] >= 1
+        self.mine()
+        assert n0.getrawtransaction(sent, True)['confirmations'] >= 1
+        assert_equal(n1.listmyassets("SGW")["SGW"], 8)
         print("T-X7 signer sighash gate + ALL e2e: OK")
 
     # ------------------------------------------------------------------
@@ -285,26 +303,31 @@ class CrossFixTest(RavenTestFramework):
     def t_deep_asset_reorg(self):
         n0 = self.nodes[0]
         p2ah = n0.addassetauthaddress(1, ["DPA!"])['address']
-        n0.issue("DPA", 40)
-        n0.generate(1)
+        program = n0.validateaddress(p2ah)['scriptPubKey'][4:]
+        self.issue_root("DPA", 40)
         n0.sendtoaddress(p2ah, 1.5)
-        n0.generate(1)
+        self.mine()
+        self.fund_anchors("DPA")
         _t = n0.transfer("DPA", 9, p2ah)
         blk_fund_ast = n0.generate(1)[0]
         n0.generate(1)
-        spend = n0.spendassetauth(p2ah, {self.nodes[1].getnewaddress(): {'transfer': {'DPA': 2}}})
+        sync_blocks(self.nodes)
+        self.fund_anchors("DPA!")
+        spend = n0.spendassetauth(p2ah, {self.nodes[1].getnewpqassetaddress(): {'transfer': {'DPA': 2}}})
         blk_spend = n0.generate(1)[0]
-        import test_framework.util as _u
-        _u.sync_blocks(self.nodes)
+        sync_blocks(self.nodes)
 
         baseline = sorted(map(json.dumps,
                           n0.getblockdeltas(blk_fund_ast)['deltas']))
-        assert any(p2ah in json.dumps(d) for d in baseline), \
-            "type-3 rows missing in baseline deltas"
+        # The funding tx in the block pays the P2AH-held form, with the program at its end
+        fund_tx = n0.getrawtransaction(_t[0], True)
+        assert any(out['scriptPubKey']['hex'].endswith(program) and
+                   out['scriptPubKey']['hex'].startswith('5154') for out in fund_tx['vout']), \
+            "P2AH-held output missing in the funding tx"
 
         # Deep invalidation BELOW the funding block: several asset-bearing
         # disconnects run with block-contextual deployment state.
-        below = n0.getblockhash(n0.getblockcount() - 3)
+        below = n0.getblock(blk_fund_ast)['previousblockhash']
         n0.invalidateblock(below)
         assert n0.ping() is None
 
@@ -314,7 +337,7 @@ class CrossFixTest(RavenTestFramework):
             "contextual asset undo failed to restore P2AH holdings"
 
         n0.reconsiderblock(below)
-        _u.sync_blocks(self.nodes)
+        sync_blocks(self.nodes)
         after = sorted(map(json.dumps,
                        n0.getblockdeltas(blk_fund_ast)['deltas']))
         assert after == baseline, "delta set changed across reorg cycle"

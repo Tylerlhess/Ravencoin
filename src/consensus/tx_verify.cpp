@@ -861,7 +861,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             }
 
             if (IsAssetNameAnRestricted(data.assetName)) {
-                if (assetCache->CheckForAssetSpendRestriction(data.assetName, data.destination, fAssetAuthDeployed)) {
+                if (assetCache->CheckForAssetSpendRestriction(data.assetName, AssetRestrictionDestination(coin.out.scriptPubKey, data.destination), fAssetAuthDeployed)) {
                     return state.DoS(100, false, REJECT_INVALID, "bad-txns-restricted-asset-transfer-from-frozen-address", false, "", tx.GetHash());
                 }
             }
@@ -879,11 +879,8 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             }
         }
 
-        // Before activation the script is an ordinary hashlock, so block
-        // acceptance stays the same for nodes that do not know this rule.
-        // Once the deployment is active, outputs created before activation
-        // keep that hashlock. Outputs created under the active rule need
-        // owner authorization. P2SH spends that reveal the same script do too.
+        // Native witness-v4 P2AH and P2AH-held assets need owner authorization.
+        // A P2AH can't be wrapped in P2SH: the interpreter refuses that form.
         if (fAssetAuthDeployed && (fHasAssetAuthInput || AssetAuthSpendNeedsOwnerRules(tx, inputs, fAssetAuthDeployed))) {
             std::string strAssetAuthError;
             int pqAssetActivationHeight;
@@ -955,7 +952,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (!TransferAssetFromScript(txout.scriptPubKey, transfer, address, fTransferScriptsSizeDeployed))
                 return state.DoS(100, false, REJECT_INVALID, "bad-tx-asset-transfer-bad-deserialize", false, "", tx.GetHash());
 
-            if (!ContextualCheckTransferAsset(assetCache, transfer, address, strError, pAssetContext))
+            if (!ContextualCheckTransferAsset(assetCache, transfer, AssetRestrictionAddress(txout.scriptPubKey, address), strError, pAssetContext))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
 
             if (fTransferOverflowActive) {
@@ -1135,7 +1132,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-issue-restricted-verifier-search-" + strError, false, "", tx.GetHash());
 
             // Check the verifier string against the destination address
-            if (!ContextualCheckVerifierString(assetCache, verifier.verifier_string, strAddress, strError, nullptr, fAssetAuthDeployed))
+            if (!ContextualCheckVerifierString(assetCache, verifier.verifier_string, AssetRestrictionAddressInTx(tx, strAddress), strError, nullptr, fAssetAuthDeployed))
                 return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
 
         } else {
