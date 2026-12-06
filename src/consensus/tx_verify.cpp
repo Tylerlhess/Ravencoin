@@ -703,6 +703,20 @@ bool Consensus::CheckTxPQAssets(const CTransaction& tx, CValidationState& state,
             return state.DoS(100, false, REJECT_INVALID, "bad-pq-asset-output");
     }
 
+    // Mineable schedules (RVNM issue, RVNE extension) take their fund address
+    // from the 25-byte prefix of the schedule output, and fund claims must be
+    // PQ-only outputs to that same address. Only a PQ-only prefix
+    // (OP_1 OP_1 <assetID> OP_DROP OP_DROP) can ever match, so require it:
+    // a classical or P2AH fund address would make the fund share unclaimable.
+    for (const CTxOut& output : tx.vout) {
+        const CScript& script = output.scriptPubKey;
+        if (!IsScriptIssueMineableAsset(script) && !IsScriptReissueMineableAsset(script))
+            continue;
+        if (script.size() < 25 || script[0] != OP_1 || script[1] != OP_1 || script[2] != 20 ||
+            script[23] != OP_DROP || script[24] != OP_DROP)
+            return state.DoS(100, false, REJECT_INVALID, "bad-pq-mineable-fund-destination");
+    }
+
     if (tx.IsCoinBase())
         return true;
     if (!inputs.HaveInputs(tx))
