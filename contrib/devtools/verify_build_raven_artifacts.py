@@ -27,6 +27,11 @@ TARGETS = {
     "aarch64": ("aarch64-linux-gnu", ("-aarch64-linux-gnu.tar.gz",), 0xB7, "elf"),
 }
 STATUS = "unsigned CI build; Windows and macOS outputs are not signed final releases"
+# Keep this order aligned with "Verify Packaged Source and Artifacts" in build-raven.yml.
+PROVENANCE_FIELDS = (
+    "commit", "target", "host", "source_archive", "depends_tree",
+    "runner_image", "configure", "workflow_run", "status",
+)
 MIN_BINARY_SIZE = 64 * 1024
 MIN_INSTALLER_SIZE = 1024 * 1024
 HEADER_READ_SIZE = 256 * 1024
@@ -533,12 +538,42 @@ def check_source_matches_checkout(path, repository, sha, dist):
 
 def parse_provenance(path):
     lines = path.read_text(encoding="utf-8").splitlines()
-    if len(lines) != 5 or any("=" not in line for line in lines):
+    if len(lines) != len(PROVENANCE_FIELDS) or any("=" not in line for line in lines):
         raise ValueError(f"{path}: invalid provenance")
     fields = dict(line.split("=", 1) for line in lines)
-    if len(fields) != 5:
-        raise ValueError(f"{path}: duplicate provenance field")
+    if tuple(fields) != PROVENANCE_FIELDS:
+        raise ValueError(f"{path}: unexpected provenance fields")
     return fields
+
+
+def check_provenance(provenance, target, host, sha, source_name, repository):
+    expected = {
+        "commit": sha, "target": target, "host": host,
+        "source_archive": source_name, "status": STATUS,
+    }
+    for key, value in expected.items():
+        if provenance[key] != value:
+            raise ValueError(f"{target}: unexpected provenance {key}={provenance[key]!r}")
+    if re.fullmatch(r"[0-9a-f]{40}", provenance["depends_tree"]) is None:
+        raise ValueError(f"{target}: invalid depends tree")
+    if re.fullmatch(r"[^:\s]+:[^:\s]+", provenance["runner_image"]) is None:
+        raise ValueError(f"{target}: invalid runner image")
+    if not provenance["configure"] or "\n" in provenance["configure"] or "\r" in provenance["configure"]:
+        raise ValueError(f"{target}: invalid configure record")
+    if re.fullmatch(r"https://github\.com/[^/\s]+/[^/\s]+/actions/runs/[0-9]+",
+                    provenance["workflow_run"]) is None:
+        raise ValueError(f"{target}: invalid workflow run")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if run_id and not provenance["workflow_run"].endswith("/actions/runs/" + run_id):
+        raise ValueError(f"{target}: provenance workflow run does not match this run")
+    if repository is not None:
+        result = subprocess.run(
+            ["git", "-C", str(repository), "rev-parse", f"{sha}:depends"],
+            capture_output=True, text=True)
+        recorded = result.stdout.strip()
+        if result.returncode or recorded != provenance["depends_tree"]:
+            raise ValueError(f"{target}: depends tree does not match commit {sha}")
+    return provenance["depends_tree"], provenance["workflow_run"]
 
 
 def parse_manifest(path):
@@ -600,18 +635,18 @@ def verify(root, sha, dist, repository=None):
 
     source_name = dist + ".tar.gz"
     source_hashes = set()
+    depends_ids = set()
+    workflow_runs = set()
     records = []
     for target, (host, suffixes, _, _) in TARGETS.items():
         bundle = root / f"raven-unsigned-{target}-{sha}"
         if not bundle.is_dir() or bundle.is_symlink():
             raise ValueError(f"{target}: bundle is not a regular directory")
-        expected_provenance = {
-            "commit": sha, "target": target, "host": host,
-            "source_archive": source_name, "status": STATUS,
-        }
         provenance = parse_provenance(bundle / "PROVENANCE.txt")
-        if provenance != expected_provenance:
-            raise ValueError(f"{target}: unexpected provenance {provenance}")
+        depends_tree, workflow_run = check_provenance(
+            provenance, target, host, sha, source_name, repository)
+        depends_ids.add(depends_tree)
+        workflow_runs.add(workflow_run)
         artifact_names = {dist + suffix for suffix in suffixes}
         expected_names = artifact_names | {source_name, "PROVENANCE.txt"}
         hashes = parse_manifest(bundle / "SHA256SUMS")
@@ -725,6 +760,8 @@ def verify(root, sha, dist, repository=None):
         })
     if len(source_hashes) != 1:
         raise ValueError(f"source archives differ: {sorted(source_hashes)}")
+    if len(depends_ids) != 1 or len(workflow_runs) != 1:
+        raise ValueError("provenance differs between targets")
     source = root / f"raven-unsigned-linux-{sha}" / source_name
     inspect_tar(source, dist)
     commit = source_commit(source)

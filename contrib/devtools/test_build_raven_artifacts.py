@@ -187,9 +187,15 @@ class ArtifactVerificationTests(unittest.TestCase):
         for target, (host, _, _, _) in verifier.TARGETS.items():
             path = self.bundle(target)
             path.mkdir(exist_ok=True)
+            run_id = os.environ.get("GITHUB_RUN_ID", "1")
             provenance = (
                 f"commit={SHA}\ntarget={target}\nhost={host}\n"
-                f"source_archive={DIST}.tar.gz\nstatus={STATUS}\n"
+                f"source_archive={DIST}.tar.gz\n"
+                f"depends_tree={'b' * 40}\n"
+                f"runner_image=unknown:unknown\n"
+                f"configure=--prefix=/\n"
+                f"workflow_run=https://github.com/Tylerlhess/Ravencoin/actions/runs/{run_id}\n"
+                f"status={STATUS}\n"
             )
             (path / "PROVENANCE.txt").write_text(provenance)
             files = dict(self.files[target])
@@ -233,6 +239,15 @@ class ArtifactVerificationTests(unittest.TestCase):
     def test_missing_target_fails(self):
         self.bundle("osx").rename(self.root / "missing")
         with self.assertRaisesRegex(ValueError, "bundle directories"):
+            self.verify()
+
+    def test_short_provenance_fails(self):
+        path = self.bundle("linux") / "PROVENANCE.txt"
+        path.write_text(
+            f"commit={SHA}\ntarget=linux\nhost={verifier.TARGETS['linux'][0]}\n"
+            f"source_archive={DIST}.tar.gz\nstatus={STATUS}\n")
+        self.rehash("linux")
+        with self.assertRaisesRegex(ValueError, "invalid provenance"):
             self.verify()
 
     def test_wrong_sha_fails_even_with_updated_manifest(self):
