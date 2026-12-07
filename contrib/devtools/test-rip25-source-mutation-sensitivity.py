@@ -62,8 +62,8 @@ CASES = (
     {
         "name": "asset_anchor_consensus",
         "source": "src/consensus/tx_verify.cpp",
-        "original": "if (anchorPrograms.count(program) == 0)",
-        "mutant": "if (false && anchorPrograms.count(program) == 0)",
+        "original": "if (anchorPrograms.count(required) == 0)",
+        "mutant": "if (false && anchorPrograms.count(required) == 0)",
         "filter": "asset_tx_tests/pq_asset_creation_height_and_anchor_rule_test",
         "assertion": r"asset_tx_tests\.cpp\([0-9]+\):.*(?:noAnchor|bad-pq-asset-anchor)",
     },
