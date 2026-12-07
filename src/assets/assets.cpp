@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <algorithm>
+#include <limits>
 #include <regex>
 #include <script/script.h>
 #include <version.h>
@@ -2400,8 +2401,13 @@ void CAssetsCache::AddToAssetBalance(const std::string& strName, const std::stri
         // Add the new amount to the balance
         if (IsAssetNameAnOwner(strName))
             mapAssetsAddressAmount.at(pair) = OWNER_ASSET_AMOUNT;
-        else
-            mapAssetsAddressAmount.at(pair) += nAmount;
+        else if (nAmount > 0 && nAmount <= MAX_MONEY) {
+            // A single credit is bounded by MAX_MONEY. The stored balance may
+            // be larger, so only reject an addition that would overflow int64.
+            CAmount& balance = mapAssetsAddressAmount.at(pair);
+            if (balance >= 0 && balance <= std::numeric_limits<CAmount>::max() - nAmount)
+                balance += nAmount;
+        }
     }
 }
 
@@ -2571,6 +2577,13 @@ bool CAssetsCache::AddBackSpentAsset(const Coin& coin, const std::string& assetN
 //! Changes Memory Only
 bool CAssetsCache::UndoTransfer(const CAssetTransfer& transfer, const std::string& address, const COutPoint& outToRemove)
 {
+    // FINDING-210: a coinbase claim outside the consensus range must not make
+    // disconnect fail. Leave the balance unchanged and let the block undo finish.
+    if (transfer.nAmount <= 0 || transfer.nAmount > MAX_MONEY) {
+        LogPrintf("%s: out-of-range asset undo %lld for %s; balance left unchanged\n",
+                  __func__, (long long)transfer.nAmount, transfer.strName);
+        return true;
+    }
     if (fAssetIndex) {
         // Make sure we are in a valid state to undo the transfer of the asset
         if (!GetBestAssetAddressAmount(*this, transfer.strName, address))

@@ -1037,6 +1037,36 @@ BOOST_AUTO_TEST_CASE(mineable_fund_claim_rules)
     BOOST_CHECK_MESSAGE(ValidateMineableCoinbaseClaims(coinbase, h, passets, *pmineablecache, state), state.GetRejectReason());
 }
 
+BOOST_AUTO_TEST_CASE(mineable_out_of_range_undo_does_not_abort)
+{
+    const bool saved = fAssetIndex;
+    fAssetIndex = true;
+    CAssetsCache cache;
+    const auto key = std::make_pair(std::string("RANGE"), std::string("RAddr"));
+    cache.mapAssetsAddressAmount[key] = 5 * COIN;
+
+    CAssetTransfer ordinary;
+    ordinary.strName = "RANGE";
+    ordinary.nAmount = COIN;
+    BOOST_CHECK(cache.RemoveTransfer(ordinary, "RAddr", COutPoint(uint256S("11"), 0)));
+    BOOST_CHECK_EQUAL(cache.mapAssetsAddressAmount[key], 4 * COIN);
+
+    CAssetTransfer negative;
+    negative.strName = "RANGE";
+    negative.nAmount = -1;
+    BOOST_CHECK(cache.RemoveTransfer(negative, "RAddr", COutPoint(uint256S("11"), 1)));
+    CAssetTransfer huge;
+    huge.strName = "RANGE";
+    huge.nAmount = MAX_MONEY + 1;
+    BOOST_CHECK(cache.RemoveTransfer(huge, "RAddr", COutPoint(uint256S("11"), 2)));
+    CAssetTransfer zero;
+    zero.strName = "RANGE";
+    zero.nAmount = 0;
+    BOOST_CHECK(cache.RemoveTransfer(zero, "RAddr", COutPoint(uint256S("11"), 3)));
+    BOOST_CHECK_EQUAL(cache.mapAssetsAddressAmount[key], 4 * COIN);
+    fAssetIndex = saved;
+}
+
 BOOST_AUTO_TEST_CASE(mineable_completed_schedule_closes_only_at_its_maximum)
 {
     ActivateAllAssetFeaturesForTest();

@@ -147,6 +147,7 @@ BASE_SCRIPTS= [
     # vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv Tests less than 15s vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
     'rpc_rawtransaction.py',
     'rpc_addressindex.py',
+    'feature_addressindex_flush.py',
     'wallet_dump.py',
     'mempool_persist.py',
     'rpc_timestampindex.py',

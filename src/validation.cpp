@@ -46,6 +46,7 @@
 #include "warnings.h"
 #include "net.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <deque>
@@ -102,6 +103,136 @@ bool fMessaging = true;
 bool fTxIndex = false;
 bool fAssetIndex = false;
 bool fAddressIndex = false;
+bool fAddressIndexStale = false;
+
+namespace {
+struct PendingAddressIndex {
+    std::vector<std::pair<CAddressIndexKey, CAmount>> add;
+    std::vector<std::pair<CAddressIndexKey, CAmount>> erase;
+    std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue>> unspent;
+    std::vector<std::pair<CSpentIndexKey, CSpentIndexValue>> spent;
+    bool empty() const { return add.empty() && erase.empty() && unspent.empty() && spent.empty(); }
+};
+std::deque<PendingAddressIndex> g_pendingAddressIndex;
+
+bool FlushPendingAddressIndex(const uint256& coinTip)
+{
+    if (!pblocktree)
+        return true;
+    for (const PendingAddressIndex& op : g_pendingAddressIndex) {
+        if (!op.add.empty() && !pblocktree->WriteAddressIndex(op.add))
+            return false;
+        if (!op.erase.empty() && !pblocktree->EraseAddressIndex(op.erase))
+            return false;
+        if (!op.unspent.empty() && !pblocktree->UpdateAddressUnspentIndex(op.unspent))
+            return false;
+        if (!op.spent.empty() && !pblocktree->UpdateSpentIndex(op.spent))
+            return false;
+    }
+    g_pendingAddressIndex.clear();
+    if (!fAddressIndex)
+        return true;
+    return pblocktree->WriteAddressIndexTip(coinTip);
+}
+
+bool SameAddressIndexRecord(const CAddressIndexKey& a, const CAddressIndexKey& b)
+{
+    return a.type == b.type && a.hashBytes == b.hashBytes && a.asset == b.asset &&
+           a.blockHeight == b.blockHeight && a.txindex == b.txindex && a.txhash == b.txhash &&
+           a.index == b.index && a.spending == b.spending;
+}
+
+bool AddressIndexInRange(const CAddressIndexKey& key, const uint160& addressHash, int type,
+                         const std::string* asset, int start, int end)
+{
+    if (key.hashBytes != addressHash || key.type != static_cast<unsigned int>(type))
+        return false;
+    if (asset && key.asset != *asset)
+        return false;
+    if (start > 0 && key.blockHeight < start)
+        return false;
+    if (end > 0 && key.blockHeight > end)
+        return false;
+    return true;
+}
+
+void OverlayPendingAddressIndex(const uint160& addressHash, int type, const std::string* asset,
+                                std::vector<std::pair<CAddressIndexKey, CAmount>>& addressIndex,
+                                int start, int end)
+{
+    LOCK(cs_main);
+    for (const PendingAddressIndex& op : g_pendingAddressIndex) {
+        for (const auto& erased : op.erase) {
+            if (!AddressIndexInRange(erased.first, addressHash, type, asset, start, end))
+                continue;
+            addressIndex.erase(std::remove_if(addressIndex.begin(), addressIndex.end(),
+                [&](const std::pair<CAddressIndexKey, CAmount>& have) {
+                    return SameAddressIndexRecord(have.first, erased.first);
+                }), addressIndex.end());
+        }
+        for (const auto& added : op.add) {
+            if (!AddressIndexInRange(added.first, addressHash, type, asset, start, end))
+                continue;
+            // A replay of a block already on disk must replace that row, not add a second one.
+            auto have = std::find_if(addressIndex.begin(), addressIndex.end(),
+                [&](const std::pair<CAddressIndexKey, CAmount>& row) {
+                    return SameAddressIndexRecord(row.first, added.first);
+                });
+            if (have == addressIndex.end())
+                addressIndex.push_back(added);
+            else
+                have->second = added.second;
+        }
+    }
+}
+
+void OverlayPendingAddressUnspent(const uint160& addressHash, int type, const std::string* asset,
+                                  std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue>>& unspent,
+                                  bool assetsOnly)
+{
+    auto matches = [&](const CAddressUnspentKey& key) {
+        if (key.hashBytes != addressHash || key.type != static_cast<unsigned int>(type))
+            return false;
+        if (assetsOnly && key.asset == RVN)
+            return false;
+        return !asset || key.asset == *asset;
+    };
+    auto same = [](const CAddressUnspentKey& a, const CAddressUnspentKey& b) {
+        return a.type == b.type && a.hashBytes == b.hashBytes && a.asset == b.asset &&
+               a.txhash == b.txhash && a.index == b.index;
+    };
+    LOCK(cs_main);
+    for (const PendingAddressIndex& op : g_pendingAddressIndex) {
+        for (const auto& change : op.unspent) {
+            if (!matches(change.first))
+                continue;
+            unspent.erase(std::remove_if(unspent.begin(), unspent.end(),
+                [&](const std::pair<CAddressUnspentKey, CAddressUnspentValue>& have) {
+                    return same(have.first, change.first);
+                }), unspent.end());
+            if (!change.second.IsNull())
+                unspent.push_back(change);
+        }
+    }
+}
+
+// 1 = a pending write, 0 = nothing pending, -1 = a pending erase.
+int LookupPendingSpentIndex(const CSpentIndexKey& key, CSpentIndexValue& value)
+{
+    LOCK(cs_main);
+    for (auto op = g_pendingAddressIndex.rbegin(); op != g_pendingAddressIndex.rend(); ++op) {
+        for (auto change = op->spent.rbegin(); change != op->spent.rend(); ++change) {
+            if (change->first.txid != key.txid || change->first.outputIndex != key.outputIndex)
+                continue;
+            if (change->second.IsNull())
+                return -1;
+            value = change->second;
+            return 1;
+        }
+    }
+    return 0;
+}
+} // namespace
 bool fTimestampIndex = false;
 bool fSpentIndex = false;
 bool fHavePruned = false;
@@ -1191,6 +1322,12 @@ bool GetSpentIndex(CSpentIndexKey &key, CSpentIndexValue &value)
     if (mempool.getSpentIndex(key, value))
         return true;
 
+    const int pending = LookupPendingSpentIndex(key, value);
+    if (pending < 0)
+        return false;
+    if (pending > 0)
+        return true;
+
     if (!pblocktree->ReadSpentIndex(key, value))
         return false;
 
@@ -1213,10 +1350,13 @@ bool GetAddressIndex(uint160 addressHash, int type, std::string assetName,
 {
     if (!fAddressIndex)
         return error("address index not enabled");
+    if (fAddressIndexStale)
+        return error("address index does not match the chain tip; restart with -reindex");
 
     if (!pblocktree->ReadAddressIndex(addressHash, type, assetName, addressIndex, start, end))
         return error("unable to get txids for address");
 
+    OverlayPendingAddressIndex(addressHash, type, &assetName, addressIndex, start, end);
     return true;
 }
 
@@ -1225,10 +1365,13 @@ bool GetAddressIndex(uint160 addressHash, int type,
 {
     if (!fAddressIndex)
         return error("address index not enabled");
+    if (fAddressIndexStale)
+        return error("address index does not match the chain tip; restart with -reindex");
 
     if (!pblocktree->ReadAddressIndex(addressHash, type, addressIndex, start, end))
         return error("unable to get txids for address");
 
+    OverlayPendingAddressIndex(addressHash, type, nullptr, addressIndex, start, end);
     return true;
 }
 
@@ -1237,10 +1380,13 @@ bool GetAddressUnspent(uint160 addressHash, int type, std::string assetName,
 {
     if (!fAddressIndex)
         return error("address index not enabled");
+    if (fAddressIndexStale)
+        return error("address index does not match the chain tip; restart with -reindex");
 
     if (!pblocktree->ReadAddressUnspentIndex(addressHash, type, assetName, unspentOutputs))
         return error("unable to get txids for address");
 
+    OverlayPendingAddressUnspent(addressHash, type, &assetName, unspentOutputs, false);
     return true;
 }
 
@@ -1249,10 +1395,13 @@ bool GetAddressUnspent(uint160 addressHash, int type,
 {
     if (!fAddressIndex)
         return error("address index not enabled");
+    if (fAddressIndexStale)
+        return error("address index does not match the chain tip; restart with -reindex");
 
     if (!pblocktree->ReadAddressUnspentIndex(addressHash, type, unspentOutputs))
         return error("unable to get txids for address");
 
+    OverlayPendingAddressUnspent(addressHash, type, nullptr, unspentOutputs, true);
     return true;
 }
 
@@ -2496,21 +2645,18 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
     // move best block pointer to prevout block
     view.SetBestBlock(pindex->pprev->GetBlockHash());
 
-    if (!ignoreAddressIndex && fAddressIndex) {
-        if (!pblocktree->EraseAddressIndex(addressIndex)) {
-            error("Failed to delete address index");
-            return DISCONNECT_FAILED;
+    // FINDING-209: keep the address and spent index in memory until the coin
+    // flush. Writing them here left the index ahead of the coins after a crash.
+    if (!ignoreAddressIndex && (fAddressIndex || fSpentIndex)) {
+        PendingAddressIndex op;
+        if (fAddressIndex) {
+            op.erase = std::move(addressIndex);
+            op.unspent = std::move(addressUnspentIndex);
         }
-        if (!pblocktree->UpdateAddressUnspentIndex(addressUnspentIndex)) {
-            error("Failed to write address unspent index");
-            return DISCONNECT_FAILED;
-        }
-    }
-
-    // The entries built above are null, which erases them: these coins are unspent again.
-    if (!ignoreAddressIndex && fSpentIndex && !pblocktree->UpdateSpentIndex(spentIndex)) {
-        error("Failed to update spent index");
-        return DISCONNECT_FAILED;
+        if (fSpentIndex)
+            op.spent = std::move(spentIndex);
+        if (!op.empty())
+            g_pendingAddressIndex.push_back(std::move(op));
     }
 
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
@@ -3479,19 +3625,19 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         if (!pblocktree->WriteTxIndex(vPos))
             return AbortNode(state, "Failed to write transaction index");
 
-    if (!ignoreAddressIndex && fAddressIndex) {
-        if (!pblocktree->WriteAddressIndex(addressIndex)) {
-            return AbortNode(state, "Failed to write address index");
+    // FINDING-209: queue until FlushStateToDisk has made the coin and asset
+    // state durable. A crash before that flush drops these updates with the cache.
+    if (!ignoreAddressIndex && (fAddressIndex || fSpentIndex)) {
+        PendingAddressIndex op;
+        if (fAddressIndex) {
+            op.add = std::move(addressIndex);
+            op.unspent = std::move(addressUnspentIndex);
         }
-
-        if (!pblocktree->UpdateAddressUnspentIndex(addressUnspentIndex)) {
-            return AbortNode(state, "Failed to write address unspent index");
-        }
+        if (fSpentIndex)
+            op.spent = std::move(spentIndex);
+        if (!op.empty())
+            g_pendingAddressIndex.push_back(std::move(op));
     }
-
-    if (!ignoreAddressIndex && fSpentIndex)
-        if (!pblocktree->UpdateSpentIndex(spentIndex))
-            return AbortNode(state, "Failed to write transaction index");
 
     if (!ignoreAddressIndex && fTimestampIndex) {
         unsigned int logicalTS = pindex->nTime;
@@ -3728,6 +3874,8 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
 
             if (passetsdb && !passetsdb->Sync())
                 return AbortNode(state, "Failed to sync asset database");
+            if ((fAddressIndex || fSpentIndex) && !FlushPendingAddressIndex(pcoinsTip->GetBestBlock()))
+                return AbortNode(state, "Failed to write address index");
             if (prestricteddb && !prestricteddb->Sync())
                 return AbortNode(state, "Failed to sync restricted asset database");
             if (pcoinsdbview && !pcoinsdbview->ClearAssetCommitPending(pcoinsdbview->GetBestBlock()))
@@ -5918,6 +6066,22 @@ bool LoadChainTip(const CChainParams& chainparams)
         chainActive.Tip()->GetBlockHash().ToString(), chainActive.Height(),
         DateTimeStrFormat("%Y-%m-%d %H:%M:%S", chainActive.Tip()->GetBlockTime()),
         GuessVerificationProgress(chainparams.TxData(), chainActive.Tip()));
+
+    if (fAddressIndex && pblocktree) {
+        uint256 indexedTip;
+        const uint256 coinTip = pcoinsTip->GetBestBlock();
+        if (!pblocktree->ReadAddressIndexTip(indexedTip)) {
+            // Older builds wrote the index during connect, before this marker existed.
+            // A clean shutdown already has the index at the coin tip. Record it.
+            if (!pblocktree->WriteAddressIndexTip(coinTip))
+                return error("%s: failed to record the address index tip", __func__);
+        } else if (indexedTip != coinTip && !fReindex) {
+            fAddressIndexStale = true;
+            SetMiscWarning("Address index does not match the chain tip after an unclean shutdown. Restart with -reindex.");
+            LogPrintf("ERROR: address index tip %s does not match coin tip %s. Address queries will fail until -reindex.\n",
+                      indexedTip.ToString(), coinTip.ToString());
+        }
+    }
     return true;
 }
 
