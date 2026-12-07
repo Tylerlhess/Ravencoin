@@ -181,12 +181,12 @@ class AssetAuthFixesTest(RavenTestFramework):
         n0.generate(1)
         self.sync_all()
         # The index key of a P2AH is the Hash160 of its 32-byte program, the same id
-        # the held form carries: OP_1 OP_4 <20-byte id>. Native RVN is type 3, shown
-        # as a label; held assets are type 1, shown as the holder ID's address.
+        # the held form carries: OP_1 OP_4 <20-byte id>. A query that names the P2AH
+        # gets that address back; a spend that has no requested spelling uses the label.
         held = [out['scriptPubKey']['hex'] for out in n0.getrawtransaction(_t[0], True)['vout']
                 if out['scriptPubKey']['hex'].startswith('5154')]
         assert_equal(len(held), 1)
-        assert_equal(index_label, 'p2ah-index:' + bytes.fromhex(held[0][6:46])[::-1].hex())
+        assert_equal(index_label, p2ah)
         asset_utxos = n2.getaddressutxos({'addresses': [p2ah], 'assetName': 'AIDXASSET'})
         assert asset_utxos and asset_utxos[0]['script'] == held[0], \
             "P2AH asset output misattributed in address index: %s" % asset_utxos

@@ -84,7 +84,7 @@ class MineableAssetsTest(RavenTestFramework):
         owner_dest = node.getnewaddress()
         node.transfer("GOLD!", 1, owner_dest)
         node.generate(1)
-        funding = node.listunspent()[0]
+        funding = next(utxo for utxo in node.listunspent() if utxo["amount"] > Decimal("501"))
         coin = self.owner_coin()
         burn = Decimal(500)
         raw = node.createrawtransaction(
