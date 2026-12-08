@@ -190,6 +190,7 @@ BASE_SCRIPTS= [
     'rpc_txoutproof.py',
     'feature_reindex.py',
     'feature_reindex_kill.py',
+    'feature_spentindex_reorg.py',
     'rpc_decodescript.py',
     'wallet_keypool.py',
     'rpc_setban.py',

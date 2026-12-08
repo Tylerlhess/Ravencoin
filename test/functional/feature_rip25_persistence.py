@@ -695,6 +695,14 @@ class RIP25PersistenceTest(RavenTestFramework):
                            '%s has delta %s at height %d' % (address, delta, height))
 
         if spent_index:
+            # getspentinfo reports a mempool spend as height -1. A disconnected
+            # block puts its transactions back in the mempool, so a coin the
+            # oracle calls unspent can still have an unconfirmed spender.
+            # A height of 0 or more is a chain-index row that disconnect failed
+            # to erase. A mempool hit is returned before the chain row, so this
+            # check cannot see a leftover row underneath it; feature_spentindex_reorg.py
+            # clears the mempool and requires the chain row to be gone.
+            mempool = set(node.getrawmempool())
             for outpoint, entry in created.items():
                 info = rpc_value(node.getspentinfo, {'txid': outpoint[0], 'index': outpoint[1]})
                 if entry['spent']:
@@ -706,7 +714,9 @@ class RIP25PersistenceTest(RavenTestFramework):
                                info.get('height') == entry['spent'][2],
                                '%s:%d expected %s, got %s' % (outpoint[0], outpoint[1], entry['spent'], info))
                 else:
-                    self.check('spentinfo_unspent_coin_%s' % direction, 'rpc_error' in info,
+                    unconfirmed = (isinstance(info, dict) and info.get('height', 0) < 0
+                                   and info.get('txid') in mempool)
+                    self.check('spentinfo_unspent_coin_%s' % direction, 'rpc_error' in info or unconfirmed,
                                '%s %s:%d is unspent at height %d but getspentinfo says %s' %
                                (entry['form'], outpoint[0], outpoint[1], height, info))
 
