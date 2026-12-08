@@ -25,7 +25,6 @@ static const char DB_COINS = 'c';
 static const char DB_BLOCK_FILES = 'f';
 static const char DB_TXINDEX = 't';
 static const char DB_ADDRESSINDEX = 'a';
-static const char DB_ADDRESSINDEX_TIP = 'I';
 static const char DB_ADDRESSUNSPENTINDEX = 'u';
 static const char DB_TIMESTAMPINDEX = 's';
 static const char DB_BLOCKHASHINDEX = 'z';
@@ -448,14 +447,6 @@ bool CBlockTreeDB::EraseAddressIndex(const std::vector<std::pair<CAddressIndexKe
     for (std::vector<std::pair<CAddressIndexKey, CAmount> >::const_iterator it=vect.begin(); it!=vect.end(); it++)
         batch.Erase(std::make_pair(DB_ADDRESSINDEX, it->first));
     return WriteBatch(batch);
-}
-
-bool CBlockTreeDB::WriteAddressIndexTip(const uint256& hash) {
-    return Write(std::make_pair(DB_ADDRESSINDEX_TIP, std::string("tip")), hash);
-}
-
-bool CBlockTreeDB::ReadAddressIndexTip(uint256& hash) {
-    return Read(std::make_pair(DB_ADDRESSINDEX_TIP, std::string("tip")), hash);
 }
 
 bool CBlockTreeDB::ReadAddressIndex(uint160 addressHash, int type, std::string assetName,

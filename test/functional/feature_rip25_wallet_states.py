@@ -25,6 +25,7 @@ from decimal import Decimal
 import os
 import shutil
 
+from test_framework.address import script_to_p2sh
 from test_framework.messages import COIN, CTransaction
 from test_framework.mininode import from_hex
 from test_framework.rip25 import (
@@ -409,7 +410,11 @@ class RIP25WalletStatesTest(RIP25TestBase):
             program_spk = bytes.fromhex(node.validateaddress(
                 node.addpqmultisigaddress(1, [node.getnewpqaddress()])['address'])['scriptPubKey'])
         assert_equal(program_spk[0], 0x50 + version)
-        p2sh = node.decodescript(program_spk.hex())['p2sh']
+        # decodescript doesn't offer a P2SH for a v2 or v3 program (see its help and
+        # feature_rip25_rpc_matrix.py), since the wallet only spends the wrapped form after
+        # importaddress. Derive the address here instead.
+        assert 'p2sh' not in node.decodescript(program_spk.hex())
+        p2sh = script_to_p2sh(program_spk)
         spk = p2sh_spk(program_spk)
         assert_equal(node.validateaddress(p2sh)['scriptPubKey'], spk.hex())
 

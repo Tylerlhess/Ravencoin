@@ -42,8 +42,20 @@ COLLIDING = 'unknown witness program that parses as an asset'
 NOT_ASSET = 'protected prefix, payload not an asset'
 MINEABLE_ISSUE = 'protected prefix, junk mineable issue marker'
 MINEABLE_REISSUE = 'protected prefix, junk mineable schedule marker'
+# A program one byte too long leaves 33 bytes after the transfer amount, and
+# CheckTransaction then reads them as an optional IPFS message: one type byte,
+# a compact-size length taken from program byte 1, and that many bytes. When
+# program[1] > 31 the read runs off the end and CheckTransaction refuses the
+# output as undeserializable. When program[1] <= 31 the read succeeds, the
+# output passes CheckTransaction, and CheckTxPQAssets refuses it because the
+# trailing program is not 32 bytes. Both are consensus refusals, decided by the
+# script bytes alone. The cases use fixed programs so the reason is fixed; a
+# wallet key's program would pick either reason at random (1 run in 8).
+LONG_PROGRAM_FAILS = 'program one byte long'
+LONG_PROGRAM_PARSES = 'program one byte long, tail parses as a message'
 OUTPUT_REASONS = {
-    'program one byte long': BAD_DESERIALIZE,
+    LONG_PROGRAM_FAILS: BAD_DESERIALIZE,
+    LONG_PROGRAM_PARSES: BAD_OUTPUT,
     COLLIDING: BAD_DESERIALIZE,
     NOT_ASSET: 'bad-txns-op-rvn-asset-not-in-right-script-location',
     MINEABLE_ISSUE: 'bad-txns-mineable-name-mismatch',
@@ -180,6 +192,11 @@ class RIP25MalformedTest(RIP25TestBase):
         good = key.asset('MFOUT')
         classical = (bytes([0x76, 0xa9, 0x14]) + hash160(b'c') + bytes([0x88, 0xac, 0xc0]) +
                      push(transfer_payload('MFOUT', TEN)) + bytes([0x75]))
+        # program_y[1] is 0xfc (a 252-byte message length); long_program[1] is 0x12.
+        long_program = sha256(b'long0')
+        assert program_y[1] > 31 and long_program[1] <= 31
+        long_fails = protected_asset_spk(HOLD_KEY, program_y, 'MFOUT', TEN) + b'\x00'
+        long_parses = protected_asset_spk(HOLD_KEY, long_program, 'MFOUT', TEN) + b'\x00'
         colliding = bytes([OP_5, 0x20]) + bytes(23) + bytes([0xc0, 0x01]) + b'rvnt' + bytes(3)
         assert_equal(len(colliding), 34)
         cases = [('mismatched program, holder %x' % op,
@@ -190,7 +207,8 @@ class RIP25MalformedTest(RIP25TestBase):
             ('first byte other than OP_1', bytes([OP_2]) + good[1:]),
             ('legacy OP_DROP ending, no program', good[:-32] + bytes([0x75])),
             ('program one byte short', good[:-1]),
-            ('program one byte long', good + b'\x00'),
+            (LONG_PROGRAM_FAILS, long_fails),
+            (LONG_PROGRAM_PARSES, long_parses),
             ('classical P2PKH asset output', classical),
             (COLLIDING, colliding),
             (NOT_ASSET, good[:27] + b'xxxxxxxx' + good[35:]),
@@ -198,8 +216,8 @@ class RIP25MalformedTest(RIP25TestBase):
             (MINEABLE_REISSUE, good[:30] + b'E' + good[31:]),
         ]
         for label, script in cases:
-            # Parsers disagree on which check sees these first: CheckTransaction
-            # can't deserialize them, which it does ahead of CheckTxPQAssets.
+            # CheckTransaction runs ahead of CheckTxPQAssets, so a payload it
+            # can't deserialize (or a check it makes first) names the reason.
             reason = OUTPUT_REASONS.get(label, BAD_OUTPUT)
             self.case('  output: ' + label, self.reject_everywhere, attempt(script), reason, None, label)
 

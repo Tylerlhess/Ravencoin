@@ -1436,6 +1436,14 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase)
     if (IsCrypted())
         return false;
 
+    // Encryption must end with a rewrite, which refuses a Berkeley DB that
+    // leaves page slack uncleared (FINDING-168). Find that out now, before
+    // any key state changes, so the wallet stays unencrypted and usable.
+    if (!dbw->ClearsFullPages()) {
+        LogPrintf("EncryptWallet: refusing; this Berkeley DB build does not clear new pages in full\n");
+        return false;
+    }
+
     CKeyingMaterial _vMasterKey;
 
     _vMasterKey.resize(WALLET_CRYPTO_KEY_SIZE);

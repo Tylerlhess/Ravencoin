@@ -1550,7 +1550,7 @@ class RIP25ModelTest(RavenTestFramework):
             partial = self.nodes[holder.signers[0]].signrawtransaction(raw)
             if not partial['complete']:
                 self.attempt('refuse', 'partial-signature', node.sendrawtransaction, partial['hex'],
-                             fragments=('non-mandatory-script-verify-flag',))
+                             fragments=('mandatory-script-verify-flag-failed',))
 
         signed = self.sign_all(holder, raw)
         if not self.invariant(signed['complete'], 'script-signing-incomplete',

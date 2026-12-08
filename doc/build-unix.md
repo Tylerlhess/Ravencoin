@@ -230,6 +230,10 @@ or building and depending on a local version of Berkeley DB 4.8. The readily ava
 As mentioned above, when maintaining portability of the wallet between the standard Raven Core distributions and independently built
 node software is desired, Berkeley DB 4.8 must be used.
 
+Wallet encryption also needs the patched Berkeley DB 4.8 built by `depends` (`make -C depends bdb`), which clears new
+database pages in full so that deleted plaintext keys cannot survive in the file. A build against a system Berkeley DB, with
+`--with-incompatible-bdb` or an unpatched 4.8, runs normally but refuses `encryptwallet`.
+
 
 ARM Cross-compilation
 -------------------

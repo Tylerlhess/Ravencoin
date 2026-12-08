@@ -786,6 +786,38 @@ bool CDBEnv::CloseDb(const std::string& strFile)
     return true;
 }
 
+/** FINDING-168: true only when Berkeley DB clears every new page of this
+ *  database in full. Otherwise deleted plaintext can survive in page slack. */
+static bool DbClearsFullPages(Db* pdb, const char* pszLogPrefix)
+{
+    u_int32_t pageSize = 0;
+    u_int32_t clearLength = 0;
+    DbMpoolFile* mpf = pdb->get_mpf();
+    const int pageResult = pdb->get_pagesize(&pageSize);
+    const int clearResult = mpf ? mpf->get_clear_len(&clearLength) : EINVAL;
+    // Berkeley DB treats an unset clear length as a full page.
+    if (pageResult != 0 || clearResult != 0 || pageSize == 0 ||
+        (clearLength != std::numeric_limits<u_int32_t>::max() &&
+         clearLength != pageSize)) {
+        LogPrintf("%s without full-page clearing "
+                  "(page result %d, clear result %d, page size %u, clear length %u)\n",
+                  pszLogPrefix, pageResult, clearResult, pageSize, clearLength);
+        return false;
+    }
+    return true;
+}
+
+bool CDB::ClearsFullPages(CWalletDBWrapper& dbw)
+{
+    if (dbw.IsDummy()) {
+        return true;
+    }
+    // Berkeley DB picks the clear length per database type and library build,
+    // the same for this open wallet handle as for the copy Rewrite creates.
+    CDB db(dbw, "r");
+    return db.pdb && DbClearsFullPages(db.pdb, "CDB::ClearsFullPages: A wallet rewrite would be refused");
+}
+
 bool CDB::Rewrite(CWalletDBWrapper& dbw, const char* pszSkip)
 {
     if (dbw.IsDummy()) {
@@ -866,21 +898,8 @@ bool CDB::Rewrite(CWalletDBWrapper& dbw, const char* pszSkip)
                         fSuccess = false;
                     }
 
-                    if (fSuccess) {
-                        u_int32_t pageSize = 0;
-                        u_int32_t clearLength = 0;
-                        DbMpoolFile* mpf = pdbCopy->get_mpf();
-                        const int pageResult = pdbCopy->get_pagesize(&pageSize);
-                        const int clearResult = mpf ? mpf->get_clear_len(&clearLength) : EINVAL;
-                        // Berkeley DB treats an unset clear length as a full page.
-                        if (pageResult != 0 || clearResult != 0 || pageSize == 0 ||
-                            (clearLength != std::numeric_limits<u_int32_t>::max() &&
-                             clearLength != pageSize)) {
-                            LogPrintf("CDB::Rewrite: Refusing rewrite without full-page clearing "
-                                      "(page result %d, clear result %d, page size %u, clear length %u)\n",
-                                      pageResult, clearResult, pageSize, clearLength);
-                            fSuccess = false;
-                        }
+                    if (fSuccess && !DbClearsFullPages(pdbCopy, "CDB::Rewrite: Refusing rewrite")) {
+                        fSuccess = false;
                     }
 
                     Dbc* pcursor = fSuccess ? db.GetCursor() : nullptr;
@@ -1046,6 +1065,11 @@ bool CDB::PeriodicFlush(CWalletDBWrapper& dbw)
 bool CWalletDBWrapper::Rewrite(const char* pszSkip)
 {
     return CDB::Rewrite(*this, pszSkip);
+}
+
+bool CWalletDBWrapper::ClearsFullPages()
+{
+    return CDB::ClearsFullPages(*this);
 }
 
 bool CWalletDBWrapper::Backup(const std::string& strDest)

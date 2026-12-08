@@ -650,6 +650,9 @@ struct ResolveCtx {
     unsigned long steps;
     int pqAssetActivationHeight;
     const std::map<uint256, COutput>& pqAnchors;
+    // The P2AH being spent from. Its own holdings are spend targets, never
+    // chain links: they need this same preimage satisfied, so they add nothing.
+    CTxDestination targetDest;
 };
 
 /** RIP-25: the P2AH that holds this output, for native witness-v4 P2AH outputs
@@ -776,6 +779,8 @@ static bool TrySatisfyName(ResolveCtx& ctx, const std::string& ownerName,
     for (const P2AHOwnerCandidate& cand : CollectP2AHOwnerCandidates(ctx.pwallet, ownerName, ctx.usedP2AH)) {
         if (++ctx.steps > MAX_ASSET_AUTH_RESOLVE_STEPS)
             return false;
+        if (cand.p2ahDest == ctx.targetDest)
+            continue;
 
         // snapshot for rollback
         std::set<COutPoint> snapUsedP2AH = ctx.usedP2AH;
@@ -882,9 +887,10 @@ static bool ResolveAssetAuth(CWallet* pwallet,
     const CAssetAuthPreimage& preimage, std::vector<AuthKeyInput>& keyInputs,
     std::vector<AuthP2AHInput>& p2ahInputs, std::set<COutPoint>& usedP2AH,
     std::set<std::pair<uint256, unsigned int> >& usedKey,
-    int pqAssetActivationHeight, const std::map<uint256, COutput>& pqAnchors)
+    int pqAssetActivationHeight, const std::map<uint256, COutput>& pqAnchors,
+    const CTxDestination& targetDest)
 {
-    ResolveCtx ctx{pwallet, mapAssetCoins, {}, {}, {}, 0, pqAssetActivationHeight, pqAnchors};
+    ResolveCtx ctx{pwallet, mapAssetCoins, {}, {}, {}, 0, pqAssetActivationHeight, pqAnchors, targetDest};
 
     if (!ResolveRequirements(ctx, preimage.vOwnerAssetNames, preimage.nRequired,
                              keyInputs, p2ahInputs, 0)) {
@@ -1084,7 +1090,7 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     std::set<COutPoint> usedP2AHAuth;
     std::set<std::pair<uint256, unsigned int> > usedKeyAuth;
     if (!ResolveAssetAuth(pwallet, mapAssetCoins, preimage, vKeyAuthInputs, vP2AHAuthInputs,
-                          usedP2AHAuth, usedKeyAuth, pqAssetActivationHeight, pqAnchors)) {
+                          usedP2AHAuth, usedKeyAuth, pqAssetActivationHeight, pqAnchors, fromDest)) {
         std::string strNeed;
         std::string strNoAnchor;
         for (const auto& name : preimage.vOwnerAssetNames) {

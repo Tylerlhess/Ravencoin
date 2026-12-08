@@ -3039,6 +3039,13 @@ UniValue encryptwallet(const JSONRPCRequest& request)
             "encryptwallet <passphrase>\n"
             "Encrypts the wallet with <passphrase>.");
 
+    if (!pwallet->GetDBHandle().ClearsFullPages()) {
+        throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED,
+            "Error: Wallet encryption is not supported by this build. Its Berkeley DB does not clear new "
+            "database pages in full, so the wallet file could keep plaintext keys. Build with the patched "
+            "Berkeley DB 4.8 from depends. The wallet was not changed.");
+    }
+
     const bool wasCrypted = pwallet->IsCrypted();
     if (!pwallet->EncryptWallet(strWalletPass)) {
         if (!wasCrypted && pwallet->IsCrypted()) {

@@ -204,8 +204,6 @@ extern int nScriptCheckThreads;
 extern bool fTxIndex;
 extern bool fAssetIndex;
 extern bool fAddressIndex;
-/** Set when the address index was left behind a flushed coin tip. Queries must fail until -reindex. */
-extern bool fAddressIndexStale;
 extern bool fSpentIndex;
 extern bool fTimestampIndex;
 extern bool fIsBareMultisigStd;

@@ -46,6 +46,12 @@ def floor_share(owned, total, gross, units=8):
     return owned * gross // total // step * step
 
 
+def holder_of(out):
+    """The holder ID an output is held under, the key a snapshot uses. Decoders show a
+    protected holder's real destination in addresses and its 20-byte ID as holder_id."""
+    return out['scriptPubKey'].get('holder_id') or out['scriptPubKey']['addresses'][0]
+
+
 class Holder:
     def __init__(self, kind, dest, pay_to, holder_id):
         self.kind = kind
@@ -125,8 +131,9 @@ class RewardsRIP25Test(RavenTestFramework):
         funding = self.miner.listunspent()[0]
         raw = self.miner.createrawtransaction([{'txid': funding['txid'], 'vout': funding['vout']}],
                                               {info['address']: {'transfer': {auth_owner: 1}}})
-        script = self.miner.decoderawtransaction(raw)['vout'][0]['scriptPubKey']
-        return Holder('p2ah', info['address'], info['address'], script['addresses'][0])
+        out = self.miner.decoderawtransaction(raw)['vout'][0]
+        assert_equal(out['scriptPubKey']['addresses'], [info['address']])
+        return Holder('p2ah', info['address'], info['address'], holder_of(out))
 
     def issue_to(self, name, shares, units=0):
         """Issue an asset from the miner and hand it to the holders in one transaction."""
@@ -226,7 +233,7 @@ class RewardsRIP25Test(RavenTestFramework):
             for out in self.payer.getrawtransaction(txid, True)['vout']:
                 asset = out['scriptPubKey'].get('asset')
                 if asset and asset['name'] == name:
-                    address = out['scriptPubKey']['addresses'][0]
+                    address = holder_of(out)
                     if address in holders:
                         paid[address] = paid.get(address, 0) + sat(asset['amount'])
         return paid
@@ -488,7 +495,7 @@ class RewardsRIP25Test(RavenTestFramework):
         for txid in txids:
             for out in self.payer.getrawtransaction(txid, True)['vout']:
                 asset = out['scriptPubKey'].get('asset')
-                if asset and asset['name'] == 'PAYLEFT' and out['scriptPubKey']['addresses'][0] == holder.id:
+                if asset and asset['name'] == 'PAYLEFT' and holder_of(out) == holder.id:
                     self.check(out['scriptPubKey']['hex'].startswith('5151'), 'CRITICAL',
                                'MONEY LOST: a departed holder was paid an asset at %s' % out['scriptPubKey']['hex'][:8])
         self.relay()
@@ -571,7 +578,7 @@ class RewardsRIP25Test(RavenTestFramework):
 
     def is_held_by(self, outpoint, holder):
         out = self.miner.getrawtransaction(outpoint['txid'], True)['vout'][outpoint['vout']]
-        return holder.id in out['scriptPubKey'].get('addresses', [])
+        return 'addresses' in out['scriptPubKey'] and holder_of(out) == holder.id
 
     def payer_with_asset(self, name, amount, units=0):
         """An asset whose owner token and supply are in the payer's wallet at a funded PQ key."""
@@ -608,7 +615,7 @@ class RewardsRIP25Test(RavenTestFramework):
         for txid in txids:
             for out in self.payer.getrawtransaction(txid, True)['vout']:
                 asset = out['scriptPubKey'].get('asset')
-                if asset and asset['name'] == 'PAYKEY' and out['scriptPubKey']['addresses'][0] in (first.id, second.id):
+                if asset and asset['name'] == 'PAYKEY' and holder_of(out) in (first.id, second.id):
                     self.check(out['scriptPubKey']['hex'].startswith('5151'), 'CRITICAL', 'not protected: %s' % out)
         self.relay()
         self.mine()
@@ -618,7 +625,7 @@ class RewardsRIP25Test(RavenTestFramework):
     def payer_anchor(self, name):
         coin_ = self.payer.listmyassets(name, True)[name]['outpoints'][0]
         out = self.payer.getrawtransaction(coin_['txid'], True)['vout'][coin_['vout']]
-        address = out['scriptPubKey']['addresses'][0]
+        address = holder_of(out)
         for described in self.payer.listpqassetaddresses().get('addresses', []):
             if described.split('|')[0] == address:
                 return described.split('|')[1]
@@ -652,7 +659,7 @@ class RewardsRIP25Test(RavenTestFramework):
         for txid in txids:
             for out in self.payer.getrawtransaction(txid, True)['vout']:
                 asset = out['scriptPubKey'].get('asset')
-                if asset and asset['name'] == pay_name and out['scriptPubKey']['addresses'][0] == form_holder.id:
+                if asset and asset['name'] == pay_name and holder_of(out) == form_holder.id:
                     want = {'script': '5153', 'P2AH': '5154'}[label]
                     self.check(out['scriptPubKey']['hex'].startswith(want), 'CRITICAL',
                                'MONEY LOST: %s holder paid in a form it cannot spend: %s' % (label, out['scriptPubKey']['hex'][:8]))

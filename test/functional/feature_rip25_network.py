@@ -632,6 +632,14 @@ class NetworkTest(RavenTestFramework):
         scores = [p.get('banscore', 0) for p in node.getpeerinfo() if p['subver'] == '/python-mininode-tester:0.0.3/']
         return max(scores) if scores else 0
 
+    def wait_for_punishment(self, peer, node, timeout=30):
+        """Waits until the node drops or scores the peer; the caller checks which happened."""
+        try:
+            wait_until(lambda: not peer.connected or self.banscore(node) >= 100, timeout=timeout,
+                       err_msg="peer was neither disconnected nor scored")
+        except AssertionError:
+            pass
+
     def test_orphan_bad_child_punishes_sender(self):
         self.log.info('An orphan with a corrupt signature punishes its sender once its parent arrives')
         node0, node1, _ = self.main_nodes
@@ -648,8 +656,9 @@ class NetworkTest(RavenTestFramework):
         good_sender.send_and_ping(MsgWitnessTx(txs[0]))
         wait_until(lambda: txs[0].hash in node1.getrawmempool(), timeout=30, err_msg='parent not accepted')
         assert txs[1].hash not in node1.getrawmempool()
-        # Same result as a direct relay of an invalid v3 spend: see test_policy_failures_do_not_ban
-        bad_sender.sync_with_ping()
+        # Same result as a direct relay of an invalid v3 spend: see test_policy_failures_do_not_ban.
+        # A local peer is disconnected rather than banned, so a ping cannot be used to sync here.
+        self.wait_for_punishment(bad_sender, node1)
         self.check(not bad_sender.connected or self.banscore(node1) >= 100,
                    'the sender of an orphan with a corrupt v3 signature was not punished')
         self.check(good_sender.connected, 'the sender of the valid parent lost its connection')
@@ -1109,7 +1118,8 @@ class NetworkTest(RavenTestFramework):
         coin.witness = [SIG_ITEM, script + bytes([OP_1])]
         tx = self.spend([coin], [CTxOut(coin.value - 5000000, p2sh)])
         peer = self.connect_peer(node)
-        peer.send_and_ping(MsgWitnessTx(tx))
+        peer.send_message(MsgWitnessTx(tx))
+        self.wait_for_punishment(peer, node)
         with mininode_lock:
             reject = peer.last_message.get('reject')
         self.log.info('  invalid v3 spend: node says %s', reject.reason if reject else None)

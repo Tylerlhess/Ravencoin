@@ -118,6 +118,11 @@ public:
      */
     bool Rewrite(const char* pszSkip=nullptr);
 
+    /** Whether Berkeley DB clears new pages in full, which Rewrite requires
+     *  (FINDING-168). Lets callers refuse before changing anything.
+     */
+    bool ClearsFullPages();
+
     /** Back up the entire database to a file.
      */
     bool Backup(const std::string& strDest);
@@ -407,6 +412,7 @@ public:
     }
 
     bool static Rewrite(CWalletDBWrapper& dbw, const char* pszSkip = nullptr);
+    bool static ClearsFullPages(CWalletDBWrapper& dbw);
 };
 
 #endif // RAVEN_WALLET_DB_H

@@ -866,6 +866,10 @@ void CTxMemPool::removeForReorg(CCoinsViewCache *pcoins, unsigned int nMemPoolHe
         if (pqAssetActivationHeight < 0 && !txToRemove.count(it) &&
             HasPQOnlyAssetOutput(tx))
             txToRemove.insert(it);
+        // Same gate as admission's premature-assetauth, against the new tip.
+        if ((pqAssetActivationHeight < 0 || !assetContext.fAssetAuthDeployed) &&
+            !txToRemove.count(it) && HasAssetAuthOutput(tx))
+            txToRemove.insert(it);
         if (!txToRemove.count(it)) {
             CValidationState state;
             bool valid = CheckTransaction(tx, state, true, true, false, &assetContext);
@@ -959,6 +963,16 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx,
     }
 
     /** RVN START */
+    // Re-run the asset rules against the new tip. Inputs may still come
+    // from the mempool, so the view reads through it.
+    CCoinsViewMemPool viewMemPool(pcoinsTip, *this);
+    const auto failsAssetRules = [&](const CTransaction& tx) {
+        CCoinsViewCache view(&viewMemPool);
+        CValidationState state;
+        std::vector<std::pair<std::string, uint256>> vReissueAssets;
+        return !Consensus::CheckTxAssets(tx, state, view, passets, false, vReissueAssets, fTransferOverflowActive, false, nullptr, 0, nullptr, nullptr, AreAssetAuthDeployed());
+    };
+
     // Get the newly added assets, and make sure they are in the entries
     std::vector<CTransaction> trans;
     for (auto it : connectedBlockData.newAssetsToAdd) {
@@ -977,8 +991,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx,
             for (auto hash : mapAssetVerifierChanged.at(it.assetName)) {
                 indexed_transaction_set::iterator i = mapTx.find(hash);
                 if (i != mapTx.end()) {
-                    CValidationState state;
-                    if (!setAlreadyRemoving.count(hash) && !CheckTransaction(i->GetTx(), state, passets)) {
+                    if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                         entries.push_back(&*i);
                         trans.emplace_back(i->GetTx());
                         setAlreadyRemoving.insert(hash);
@@ -993,8 +1006,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx,
             for (auto hash : mapAddressesQualifiersChanged.at(it.address)) {
                 indexed_transaction_set::iterator i = mapTx.find(hash);
                 if (i != mapTx.end()) {
-                    CValidationState state;
-                    if (!setAlreadyRemoving.count(hash) && !CheckTransaction(i->GetTx(), state, passets)) {
+                    if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                         entries.push_back(&*i);
                         trans.emplace_back(i->GetTx());
                         setAlreadyRemoving.insert(hash);
@@ -1010,8 +1022,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx,
                 for (auto hash : mapAssetMarkedGlobalFrozen.at(it.assetName)) {
                     indexed_transaction_set::iterator i = mapTx.find(hash);
                     if (i != mapTx.end()) {
-                        CValidationState state;
-                        if (!setAlreadyRemoving.count(hash) && !CheckTransaction(i->GetTx(), state, passets)) {
+                        if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                             entries.push_back(&*i);
                             trans.emplace_back(i->GetTx());
                             setAlreadyRemoving.insert(hash);
@@ -1091,9 +1102,10 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx,
     {
         txiter it = mapTx.find(tx.GetHash());
         if (it != mapTx.end()) {
+            // These are not in the block, so their children are now invalid too
             setEntries stage;
-            stage.insert(it);
-            RemoveStaged(stage, true, MemPoolRemovalReason::BLOCK);
+            CalculateDescendants(it, stage);
+            RemoveStaged(stage, false, MemPoolRemovalReason::BLOCK);
         }
         removeConflicts(tx);
         ClearPrioritisation(tx.GetHash());

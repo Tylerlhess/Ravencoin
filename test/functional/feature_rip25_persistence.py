@@ -45,6 +45,10 @@ PRUNE_ARGS = BASE_ARGS + ['-prune=1', '-assetindex', '-addressindex', '-spentind
 BURN = 'n1issueAssetXXXXXXXXXXXXXXXXWdnemQ'
 NATIVE = {'5220': 'native_v2', '5320': 'native_v3', '5420': 'native_v4'}
 HELD = {'5151': 'held_key', '5153': 'held_script', '5154': 'held_p2ah'}
+# Native witness-v2 and v3 RVN is not in the address index (doc/RIP-0025-P2AH.md), so the
+# index RPCs refuse those addresses. feature_rip25_rpc_matrix.py pins the same refusal.
+UNINDEXED_FORMS = {'native_v2', 'native_v3'}
+UNINDEXED_REFUSAL = 'Invalid address'
 MIN_BLOCKS_TO_KEEP = 288
 
 
@@ -656,8 +660,11 @@ class RIP25PersistenceTest(RavenTestFramework):
             forms = {entry['form'] for _, entry in entries}
             refused = isinstance(utxos, dict)
             if refused or isinstance(deltas, dict):
+                # Only the documented refusal of an unindexed form is expected
+                documented = forms <= UNINDEXED_FORMS and all(
+                    isinstance(r, dict) and r.get('rpc_error') == UNINDEXED_REFUSAL for r in (utxos, deltas))
                 for form in forms:
-                    self.check('index_rpc_refuses_%s' % form, False, '%s: %s %s' % (address, utxos, deltas))
+                    self.check('index_rpc_refuses_%s' % form, documented, '%s: %s %s' % (address, utxos, deltas))
                 continue
             have = {(u['txid'], u['outputIndex']): u for u in utxos}
             for outpoint, entry in entries:
@@ -904,7 +911,13 @@ class RIP25PersistenceTest(RavenTestFramework):
         classic = node.getnewaddress()
         self.check('control_classic_query', isinstance(rpc_value(node.getaddressutxos, {'addresses': [classic]}), list),
                    'a classical query failed')
-        for label, address in (('native_v2', self.native_v2), ('native_v3', self.native_v3), ('native_v4', self.p2ah)):
+        for label, address in (('native_v2', self.native_v2), ('native_v3', self.native_v3)):
+            # Documented limitation: no index entry, so a clear refusal rather than an empty answer
+            for rpc in ('getaddressutxos', 'getaddressbalance', 'getaddressdeltas', 'getaddresstxids',
+                        'getaddressmempool'):
+                self.attempt('%s_refuses_%s' % (rpc, label), assert_raises_rpc_error, -5, UNINDEXED_REFUSAL,
+                             getattr(node, rpc), {'addresses': [address]})
+        for label, address in (('native_v4', self.p2ah),):
             got = rpc_value(node.getaddressutxos, {'addresses': [address]})
             self.log.info('  %s %s: %.200s', label, address, got)
             self.check('getaddressutxos_accepts_%s' % label, isinstance(got, list), '%s: %s' % (address, got))
@@ -1162,7 +1175,8 @@ class RIP25PersistenceTest(RavenTestFramework):
         victim = self.fresh_victim()
         node = self.node
         connect_nodes(victim, 0)
-        wait_until(lambda: victim.getblockcount() >= self.first_form_height - 1, timeout=300)
+        wait_until(lambda: victim.getblockcount() >= self.first_form_height - 1, timeout=300,
+                   err_msg='victim never synced to the first form')
         self.stop_node(3)
         victim_tip = None
 
@@ -1219,7 +1233,8 @@ class RIP25PersistenceTest(RavenTestFramework):
             args = FULL_ARGS + ['-dbcrashaftercoinsflushheight=%d' % height]
             victim = self.fresh_victim(args)
             connect_nodes(victim, 0)
-            wait_until(lambda: victim.getblockcount() >= height - 1, timeout=300)
+            wait_until(lambda: victim.getblockcount() >= height - 1, timeout=300,
+                       err_msg='victim never synced')
             disconnect_nodes(victim, 0)
             self.stop_node(3)
             self.start_node(3, args)

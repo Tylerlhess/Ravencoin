@@ -73,9 +73,12 @@ ML_DSA_KEY = 1312
 MAX_PQ_ELEMENT = 4096
 MAX_PQ_SCRIPT = 25600
 # Dropping the standard flags also drops WITNESS, so a witness program that fails is
-# labelled non-mandatory on both paths. Whether a rule is policy only shows in the
-# block result, not in the label: see test_policy_only_script_rules.
+# labelled non-mandatory in a block. The mempool re-checks a witness spend against the
+# tip's consensus flags once RIP-25 is active and labels a failure there mandatory, which
+# punishes the peer that relayed it. Policy-only rules keep the non-mandatory label:
+# see test_policy_only_script_rules.
 SCRIPT_FAILED = 'non-mandatory-script-verify-flag (%s)'
+CONSENSUS_FAILED = 'mandatory-script-verify-flag-failed (%s)'
 FEE = Decimal('0.1')
 
 
@@ -267,6 +270,10 @@ class RejectsTest(RavenTestFramework):
             if self.node.getbestblockhash() != tip:
                 self.fail(name, 'the block was connected')
         self.log.info('  refused %-45s %s', name, reason[:80])
+
+    def script_refused(self, name, tx, message):
+        """A witness spend that fails consensus: mandatory in the mempool, the script error in a block."""
+        self.refused(name, tx, CONSENSUS_FAILED % message, block_reason=SCRIPT_FAILED % message)
 
     def block_refused(self, name, reason, txs=(), **kwargs):
         self.refusals += 1
@@ -752,7 +759,7 @@ class RejectsTest(RavenTestFramework):
             ('v2-bad-signature', real_coin, [sig, key], 'PQ ML-DSA-44 signature verification failed'),
         )
         for name, coin, stack, message in cases:
-            self.refused(name, self.spend(coin, stack), SCRIPT_FAILED % message)
+            self.script_refused(name, self.spend(coin, stack), message)
 
         # Control: a wallet key spends through the same program form
         address = self.node.getnewpqaddress()
@@ -769,13 +776,14 @@ class RejectsTest(RavenTestFramework):
         good = self.v3_coin(script)
         short = self.pay([out(COIN, bytes([OP_3, 20]) + bytes([1]) * 20)])[0]
 
-        self.refused('v3-wrong-length', self.spend(short, [script]),
-                     SCRIPT_FAILED % 'Witness program has incorrect length')
+        self.script_refused('v3-wrong-length', self.spend(short, [script]),
+                            'Witness program has incorrect length')
+        # No witness at all: it may have been stripped in transit, so the sender is not punished
         self.refused('v3-empty-witness', self.spend(good), SCRIPT_FAILED % 'Witness program was passed an empty witness')
-        self.refused('v3-script-mismatch', self.spend(good, [bytes([OP_2])]),
-                     SCRIPT_FAILED % 'Witness program hash mismatch')
-        self.refused('v3-script-sig', self.spend(good, [script], script_sig=bytes([OP_1])),
-                     SCRIPT_FAILED % 'Witness requires empty scriptSig')
+        self.script_refused('v3-script-mismatch', self.spend(good, [bytes([OP_2])]),
+                            'Witness program hash mismatch')
+        self.script_refused('v3-script-sig', self.spend(good, [script], script_sig=bytes([OP_1])),
+                            'Witness requires empty scriptSig')
 
         key = bytes([1]) * ML_DSA_KEY
         sig = bytes([2]) * ML_DSA_SIG
@@ -807,13 +815,9 @@ class RejectsTest(RavenTestFramework):
         coins = self.pay([out(COIN, bytes([OP_3, 32]) + sha256(case[1])) for case in cases])
         for case, coin in zip(cases, coins):
             name, witness_script, args, message = case
-            expected = SCRIPT_FAILED % message
-            block_reason = None
-            if name == 'v3-wrong-signature':
-                # Both refuse it. The mempool's first failure is the policy flag NULLFAIL.
-                expected = SCRIPT_FAILED % 'Signature must be zero for failed CHECK(MULTI)SIG operation'
-                block_reason = SCRIPT_FAILED % message
-            self.refused(name, self.spend(coin, list(args) + [witness_script]), expected, block_reason=block_reason)
+            # For v3-wrong-signature the mempool's first failure is the policy flag NULLFAIL;
+            # the reason reported is the consensus failure found by the re-check.
+            self.script_refused(name, self.spend(coin, list(args) + [witness_script]), message)
 
         self.accepted('v3-control', self.spend(good, [script]))
         self.mine()
@@ -834,15 +838,15 @@ class RejectsTest(RavenTestFramework):
         coins = dict(zip(['at', 'over', 'nops_ok', 'nops_over', 'drop', 'push_over', 'one'],
                          self.pay([out(COIN, bytes([OP_3, 32]) + sha256(s)) for s in scripts])))
 
-        self.refused('v3-script-too-big', self.spend(coins['over'], [over_limit]), SCRIPT_FAILED % 'Script is too big')
-        self.refused('v3-too-many-ops', self.spend(coins['nops_over'], [nops_over]), SCRIPT_FAILED % 'Operation limit exceeded')
-        self.refused('v3-witness-item-too-big', self.spend(coins['drop'], [bytes(MAX_PQ_ELEMENT + 1), drop_arg]),
-                     SCRIPT_FAILED % 'Push value size limit exceeded')
-        self.refused('v3-script-push-too-big', self.spend(coins['push_over'], [push_over]),
-                     SCRIPT_FAILED % 'Push value size limit exceeded')
+        self.script_refused('v3-script-too-big', self.spend(coins['over'], [over_limit]), 'Script is too big')
+        self.script_refused('v3-too-many-ops', self.spend(coins['nops_over'], [nops_over]), 'Operation limit exceeded')
+        self.script_refused('v3-witness-item-too-big', self.spend(coins['drop'], [bytes(MAX_PQ_ELEMENT + 1), drop_arg]),
+                            'Push value size limit exceeded')
+        self.script_refused('v3-script-push-too-big', self.spend(coins['push_over'], [push_over]),
+                            'Push value size limit exceeded')
         # MAX_STACK_SIZE + 2 * 20 + 3 arguments are the most a witness may start with
-        self.refused('v3-too-many-witness-items', self.spend(coins['one'], [b''] * 1044 + [one]),
-                     SCRIPT_FAILED % 'Stack size limit exceeded')
+        self.script_refused('v3-too-many-witness-items', self.spend(coins['one'], [b''] * 1044 + [one]),
+                            'Stack size limit exceeded')
 
         self.accepted('v3-script-at-limit', self.spend(coins['at'], [at_limit], fee=Decimal('1')))
         self.accepted('v3-ops-at-limit', self.spend(coins['nops_ok'], [nops_ok]))
@@ -872,7 +876,7 @@ class RejectsTest(RavenTestFramework):
     def test_witness_v4_program(self):
         self.log.info('Witness v4: only the program length reaches the interpreter')
         short = self.pay([out(COIN, bytes([OP_4, 20]) + bytes([1]) * 20)])[0]
-        self.refused('v4-wrong-length', self.spend(short, [b'\x01']), SCRIPT_FAILED % 'Witness program has incorrect length')
+        self.script_refused('v4-wrong-length', self.spend(short, [b'\x01']), 'Witness program has incorrect length')
 
     def test_short_p2ah_shaped_coin(self):
         self.log.info('A short script shaped like a P2AH-held asset')
@@ -969,7 +973,9 @@ class RejectsTest(RavenTestFramework):
         self.log.info('  mempool after the next block: %d', len(node.getrawmempool()))
 
         self.log.info('Rules that depend on a frozen asset')
-        self.advance_template(root, second)
+        # The refused second freeze never existed, so the owner token is still at the
+        # output of the first freeze, which advance_template already recorded.
+        assert node.gettxout(root['owner']['txid'], root['owner']['vout']) is not None, root['owner']
         coin = self.next_coin(10)
         change = out(int(coin['amount'] * COIN) - COIN, self.wallet_script())
         owner = self.owner_output(root)

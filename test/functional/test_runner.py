@@ -75,6 +75,17 @@ EXTENDED_SCRIPTS = [
     'feature_mempool_reissue_restart.py',
     'feature_transfer_sidebranch.py',
     'feature_pq_asset_anchor.py',
+    'feature_addressindex_orphan_rows.py',
+    'feature_addressindex_differential.py',
+    'feature_rip25_persistence.py',
+    'feature_rip25_rpc_matrix.py',
+    'feature_rip25_network.py',
+    'feature_mineable_rules.py',
+    'feature_rip25_model.py',
+    'feature_rip25_rejects.py',
+    'feature_rip25_mixed_versions.py',
+    'feature_chain_accumulator.py',
+    'feature_asset_rapid_transfers.py',
     'feature_assetauth_typed_null_data_gate.py',
     'feature_pq_asset_authority_selection.py',
     'feature_pq_asset_source_rpc.py',
@@ -716,7 +727,9 @@ def check_script_list(src_dir):
     python_files = set([t for t in os.listdir(script_dir) if t[-3:] == ".py"])
     missed_tests = list(python_files - set(map(lambda x: x.split()[0], ALL_SCRIPTS + NON_SCRIPTS + SKIPPED_TESTS)))
     if len(missed_tests) != 0:
-        print("%sWARNING!%s The following scripts are not being run:\n%s \nCheck the test lists in test_runner.py." % (BOLD[1], BOLD[0], "\n".join(missed_tests)))
+        print("%sERROR!%s The following scripts are not being run:\n%s \nCheck the test lists in test_runner.py." % (BOLD[1], BOLD[0], "\n".join(missed_tests)))
+        # A test that is never run is a gate that silently passes. Refuse to continue.
+        sys.exit(1)
 
 
 def get_cpu_count():
