@@ -882,6 +882,9 @@ class RIP25PersistenceTest(RavenTestFramework):
         self.baseline = self.snapshot(self.node, wallet=True)
         self.check('baseline_assets_present', self.baseline['byasset']['RIPKEY'] != {}, 'no holders')
         self.chain_baseline = {k: v for k, v in self.baseline.items() if k != 'wallet'}
+        # requestsnapshot writes a local database. A node that only synced the
+        # chain never captured it, so getsnapshot is null there by design.
+        self.chain_shared = {k: v for k, v in self.chain_baseline.items() if k != 'snapshot'}
         for name in self.schedules:
             self.check('baseline_accrual_' + name, 'rpc_error' not in self.baseline['accrual'][name],
                        self.baseline['accrual'][name])
@@ -1148,7 +1151,7 @@ class RIP25PersistenceTest(RavenTestFramework):
                 self.check_index_after_crash(victim, restarted)
         connect_nodes(victim, 0)
         self.wait_for_tip(victim)
-        self.compare(self.chain_baseline, victim, 'kill_during_sync')
+        self.compare(self.chain_shared, victim, 'kill_during_sync')
         self.check_index_against_chain(victim, self.tip_height, 'after_kill_during_sync')
 
     def check_index_after_crash(self, victim, height):
@@ -1176,7 +1179,7 @@ class RIP25PersistenceTest(RavenTestFramework):
             # Without -reindex: an interrupted reindex has to resume by itself
             self.start_node(3, FULL_ARGS)
             self.wait_for_tip(victim)
-            self.compare(self.chain_baseline, victim, 'kill_during_reindex')
+            self.compare(self.chain_shared, victim, 'kill_during_reindex')
         self.check_index_against_chain(victim, self.tip_height, 'after_kill_during_reindex')
 
     def test_dbcrash(self):
@@ -1232,7 +1235,7 @@ class RIP25PersistenceTest(RavenTestFramework):
         self.stop_node(3)
         self.start_node(3, FULL_ARGS)
         self.wait_for_tip(victim)
-        self.compare(self.chain_baseline, victim, 'dbcrash')
+        self.compare(self.chain_shared, victim, 'dbcrash')
         self.check_index_against_chain(victim, self.tip_height, 'after_dbcrash')
 
     def test_coins_flush_gap(self):
@@ -1268,7 +1271,7 @@ class RIP25PersistenceTest(RavenTestFramework):
             self.start_node(3, FULL_ARGS)
             connect_nodes(victim, 0)
             self.wait_for_tip(victim)
-            self.compare(self.chain_baseline, victim, 'coins_flush_gap_' + mark)
+            self.compare(self.chain_shared, victim, 'coins_flush_gap_' + mark)
             self.check_index_against_chain(victim, self.tip_height, 'after_coins_flush_gap')
 
     def test_enable_indexes(self):
@@ -1276,8 +1279,8 @@ class RIP25PersistenceTest(RavenTestFramework):
         other = self.nodes[1]
         connect_nodes(other, 0)
         self.wait_for_tip(other)
-        chain_only = {k: v for k, v in self.chain_baseline.items()
-                      if k not in ('snapshot', 'byasset', 'byaddress', 'utxos', 'utxos_rvn', 'balance', 'deltas', 'spent')}
+        chain_only = {k: v for k, v in self.chain_shared.items()
+                      if k not in ('byasset', 'byaddress', 'utxos', 'utxos_rvn', 'balance', 'deltas', 'spent')}
         self.compare(chain_only, other, 'no_index_node', indexes=False)
         assert_raises_rpc_error(-5, 'No information available', other.getaddressutxos, {'addresses': [self.p2ah]})
         self.stop_node(1)
@@ -1285,10 +1288,10 @@ class RIP25PersistenceTest(RavenTestFramework):
         self.assert_start_raises_init_error(1, BASE_ARGS + INDEX_ARGS, 'You need to rebuild the database')
         self.start_node(1, BASE_ARGS + INDEX_ARGS + ['-reindex'])
         self.wait_for_tip(other)
-        self.compare(self.chain_baseline, other, 'indexes_enabled_by_reindex')
+        self.compare(self.chain_shared, other, 'indexes_enabled_by_reindex')
         self.check_index_against_chain(other, self.tip_height, 'after_enable')
         self.node_restart(1, BASE_ARGS + INDEX_ARGS)
-        self.compare(self.chain_baseline, other, 'restart_after_enabling_indexes')
+        self.compare(self.chain_shared, other, 'restart_after_enabling_indexes')
 
     # ------------------------------------------------------------------ wallets
     def spend_each_form(self, key):

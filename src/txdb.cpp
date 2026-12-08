@@ -43,6 +43,12 @@ static const char DB_LAST_BLOCK = 'l';
 
 static constexpr uint8_t RIP25_CONTEXT_CHAINSTATE_VERSION = 1;
 static constexpr uint8_t ASSET_COMMIT_MARKER_VERSION = 1;
+static bool fChainstateRecovery = false;
+
+void SetChainstateRecovery(bool recovering)
+{
+    fChainstateRecovery = recovering;
+}
 
 namespace {
 
@@ -224,7 +230,7 @@ bool CCoinsViewDB::BatchWrite(CCoinsMap &mapCoins, const uint256 &hashBlock) {
             LogPrint(BCLog::COINDB, "Writing partial batch of %.2f MiB\n", batch.SizeEstimate() * (1.0 / 1048576.0));
             db.WriteBatch(batch);
             batch.Clear();
-            if (crash_simulate) {
+            if (crash_simulate && !fChainstateRecovery) {
                 static FastRandomContext rng;
                 if (rng.randrange(crash_simulate) == 0) {
                     LogPrintf("Simulating a crash. Goodbye.\n");

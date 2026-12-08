@@ -61,7 +61,8 @@ class AssetTransferCrashTest(RavenTestFramework):
         with open(os.path.join(source_node.datadir, 'regtest', 'debug.log'), encoding='utf-8') as log:
             debug_log = log.read()
         assert 'Simulating a crash. Goodbye.' in debug_log
-        assert 'Asset database state is interrupted or not certified' in debug_log
+        assert 'Restored chainstate to certified asset tip' in debug_log
+        assert 'rebuilding chainstate' not in debug_log
         assert 'Replaying blocks' not in debug_log
         wait_until(lambda: source_node.getbestblockhash() == transfer_block,
                    err_msg='asset transfer recovery did not reach the expected tip',

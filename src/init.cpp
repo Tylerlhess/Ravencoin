@@ -1751,8 +1751,8 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                 // active RIP-25 block must prove that its signature context
                 // was enforced. Check before ReplayBlocks, which reconstructs
                 // the UTXO effects without rerunning script validation.
-                const uint256 chainstateBestBlock = pcoinsdbview->GetBestBlock();
-                const std::vector<uint256> chainstateHeadBlocks = pcoinsdbview->GetHeadBlocks();
+                uint256 chainstateBestBlock = pcoinsdbview->GetBestBlock();
+                std::vector<uint256> chainstateHeadBlocks = pcoinsdbview->GetHeadBlocks();
                 uint256 chainstateCandidate = chainstateBestBlock;
                 if (chainstateCandidate.IsNull() && chainstateHeadBlocks.size() == 2) {
                     chainstateCandidate = chainstateHeadBlocks[0];
@@ -1760,12 +1760,12 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
 
                 bool fRIP25ActiveInChainstate = false;
                 bool fChainstateTipsResolved = true;
-                const bool fCompleteChainstate =
+                bool fCompleteChainstate =
                     !chainstateBestBlock.IsNull() && chainstateHeadBlocks.empty();
-                const bool fInterruptedChainstate =
+                bool fInterruptedChainstate =
                     chainstateBestBlock.IsNull() && chainstateHeadBlocks.size() == 2 &&
                     !chainstateHeadBlocks[0].IsNull();
-                const bool fEmptyChainstate =
+                bool fEmptyChainstate =
                     chainstateBestBlock.IsNull() && chainstateHeadBlocks.empty();
 
                 if (!fCompleteChainstate && !fInterruptedChainstate && !fEmptyChainstate) {
@@ -1787,16 +1787,35 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                     }
                 }
 
-                // Coins and asset records live in different databases. A
-                // completed coins batch alone does not prove that the asset
-                // database reached the same tip. ReplayBlocks cannot safely
-                // repair an interrupted asset transfer because its spent
-                // input may already have disappeared from the coins database.
+                // Coins and asset records live in different databases. When the
+                // asset dump did not start, roll the coins back to the last
+                // certified tip and let the best chain reconnect. A torn
+                // asset dump still takes the full rebuild below.
                 const bool fAssetStateNeedsRebuild = !fEmptyChainstate &&
                     (fInterruptedChainstate ||
                      pcoinsdbview->HasAssetCommitPending() ||
                      pcoinsdbview->GetAssetCommitValidatedTip() != chainstateBestBlock);
-                if (fAssetStateNeedsRebuild) {
+                if (fAssetStateNeedsRebuild &&
+                    RecoverUncertifiedChainstate(chainparams, pcoinsdbview)) {
+                    chainstateBestBlock = pcoinsdbview->GetBestBlock();
+                    chainstateHeadBlocks = pcoinsdbview->GetHeadBlocks();
+                    chainstateCandidate = chainstateBestBlock;
+                    fCompleteChainstate = !chainstateBestBlock.IsNull() && chainstateHeadBlocks.empty();
+                    fInterruptedChainstate = false;
+                    fEmptyChainstate = chainstateBestBlock.IsNull() && chainstateHeadBlocks.empty();
+                    fChainstateTipsResolved = fCompleteChainstate || fEmptyChainstate;
+                    fRIP25ActiveInChainstate = false;
+                    if (fCompleteChainstate) {
+                        LOCK(cs_main);
+                        const auto recovered = mapBlockIndex.find(chainstateBestBlock);
+                        if (recovered == mapBlockIndex.end()) {
+                            fChainstateTipsResolved = false;
+                        } else {
+                            fRIP25ActiveInChainstate = IsPQWitnessDiscountActive(
+                                    recovered->second->pprev, chainparams.GetConsensus());
+                        }
+                    }
+                } else if (fAssetStateNeedsRebuild) {
                     // Do not erase the only copy of a pruned chainstate or a
                     // chainstate whose block data is not locally available.
                     if (fHavePruned) {

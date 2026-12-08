@@ -29,6 +29,9 @@ namespace txdb_tests { class CCoinsViewDBTestAccess; }
  * interrupted coins database state. Null marker hashes mean absent or
  * unsupported marker records.
  */
+/** Recovery flushes must finish. -dbcrashratio applies to ordinary flushes only. */
+void SetChainstateRecovery(bool recovering);
+
 bool IsRIP25ContextChainstateCurrent(const uint256& bestBlock,
                                      const std::vector<uint256>& headBlocks,
                                      const uint256& validatedTip,

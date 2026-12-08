@@ -38,6 +38,8 @@
 #include "txmempool.h"
 #include "ui_interface.h"
 #include "undo.h"
+
+#include <memory>
 #include "util.h"
 #include "utilmoneystr.h"
 #include "utilstrencodings.h"
@@ -2087,7 +2089,11 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
     std::vector<std::pair<CSpentIndexKey, CSpentIndexValue> > spentIndex;
 
     // undo transactions in reverse order
-    CAssetsCache tempCache(*assetsCache);
+    // A null asset cache restores coins and indexes only. Recovery uses that
+    // when the asset database is still at an older certified tip.
+    std::unique_ptr<CAssetsCache> spendCache;
+    if (assetsCache)
+        spendCache.reset(new CAssetsCache(*assetsCache));
     for (int i = block.vtx.size() - 1; i >= 0; i--) {
         const CTransaction &tx = *(block.vtx[i]);
         uint256 hash = tx.GetHash();
@@ -2165,7 +2171,7 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
             if (!tx.vout[o].scriptPubKey.IsUnspendable()) {
                 COutPoint out(hash, o);
                 Coin coin;
-                bool is_spent = view.SpendCoin(out, &coin, &tempCache, &assetContext); /** RVN START */ /* Pass assetsCache into the SpendCoin function */ /** RVN END */
+                bool is_spent = view.SpendCoin(out, &coin, spendCache.get(), &assetContext); /** RVN START */ /* Pass assetsCache into the SpendCoin function */ /** RVN END */
                 if (!is_spent || tx.vout[o] != coin.out || pindex->nHeight != coin.nHeight || is_coinbase != coin.fCoinBase) {
                     fClean = false; // transaction output mismatch
                 }
@@ -3726,6 +3732,12 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
                 std::_Exit(0);
             }
 
+            // The dump is not one batch. A crash after this marker and before
+            // WriteAssetDumpTip leaves a torn asset database, which startup
+            // must not treat as the previous certified tip.
+            if (passetsdb && !passetsdb->MarkAssetDumpOpen())
+                return AbortNode(state, "Failed to mark the asset database dump");
+
             /** RVN START */
             // A reorg can leave asset removals dirty even when its new tip is
             // before asset activation. Persist them before certifying coins.
@@ -3759,6 +3771,8 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
                 return AbortNode(state, "Failed to sync asset database");
             if (prestricteddb && !prestricteddb->Sync())
                 return AbortNode(state, "Failed to sync restricted asset database");
+            if (passetsdb && pcoinsdbview && !passetsdb->WriteAssetDumpTip(pcoinsdbview->GetBestBlock()))
+                return AbortNode(state, "Failed to record the asset database tip");
             if (pcoinsdbview && !pcoinsdbview->ClearAssetCommitPending(pcoinsdbview->GetBestBlock()))
                 return AbortNode(state, "Failed to certify asset database state");
             /** RVN END */
@@ -6105,6 +6119,168 @@ static bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs,
     }
     if (fMineable && !CommitMineableBlockLayer(mineableLayer, pindex->GetBlockHash()))
         return error("ReplayBlock(): failed to commit mineable schedules at %d", pindex->nHeight);
+    return true;
+}
+
+static bool RepairInterruptedCoins(const CChainParams& params, CCoinsView* view)
+{
+    std::vector<uint256> hashHeads = view->GetHeadBlocks();
+    if (hashHeads.empty())
+        return true;
+    if (hashHeads.size() != 2 || hashHeads[0].IsNull())
+        return error("RepairInterruptedCoins(): unknown inconsistent state");
+
+    LogPrintf("Repairing an interrupted coins flush\n");
+    CCoinsViewCache cache(view);
+    const CBlockIndex* pindexOld = nullptr;
+    const CBlockIndex* pindexFork = nullptr;
+
+    auto itNew = mapBlockIndex.find(hashHeads[0]);
+    if (itNew == mapBlockIndex.end())
+        return error("RepairInterruptedCoins(): reorganization to unknown block requested");
+    const CBlockIndex* pindexNew = itNew->second;
+
+    if (!hashHeads[1].IsNull()) {
+        auto itOld = mapBlockIndex.find(hashHeads[1]);
+        if (itOld == mapBlockIndex.end())
+            return error("RepairInterruptedCoins(): reorganization from unknown block requested");
+        pindexOld = itOld->second;
+        pindexFork = LastCommonAncestor(pindexOld, pindexNew);
+        if (!pindexFork)
+            return error("RepairInterruptedCoins(): no common ancestor");
+    }
+
+    while (pindexOld != pindexFork) {
+        if (pindexOld->nHeight > 0) {
+            CBlock block;
+            if (!ReadBlockFromDisk(block, pindexOld, params.GetConsensus()))
+                return error("RepairInterruptedCoins(): ReadBlockFromDisk failed at %d", pindexOld->nHeight);
+            // Coins only. Indexes already match the connected chain, and the
+            // asset database is still at the last certified tip.
+            if (DisconnectBlock(block, pindexOld, cache, nullptr, true, false, nullptr) == DISCONNECT_FAILED)
+                return error("RepairInterruptedCoins(): DisconnectBlock failed at %d", pindexOld->nHeight);
+        }
+        pindexOld = pindexOld->pprev;
+    }
+
+    const int nForkHeight = pindexFork ? pindexFork->nHeight : 0;
+    for (int nHeight = nForkHeight + 1; nHeight <= pindexNew->nHeight; ++nHeight) {
+        const CBlockIndex* pindex = pindexNew->GetAncestor(nHeight);
+        if (!pindex || !RollforwardBlock(pindex, cache, params, nullptr, nullptr))
+            return false;
+    }
+
+    cache.SetBestBlock(pindexNew->GetBlockHash());
+    if (!cache.Flush())
+        return error("RepairInterruptedCoins(): failed to flush recovered coins");
+    return true;
+}
+
+bool RecoverUncertifiedChainstate(const CChainParams& params, CCoinsViewDB* coinsdb)
+{
+    if (!coinsdb)
+        return false;
+    struct RecoveryGuard {
+        RecoveryGuard() { SetChainstateRecovery(true); }
+        ~RecoveryGuard() { SetChainstateRecovery(false); }
+    } guard;
+    // A torn asset dump has already overwritten the certified records.
+    // Rolling the coins back would pair them with that torn database.
+    if (passetsdb && passetsdb->IsAssetDumpOpen()) {
+        LogPrintf("Asset database dump was interrupted; chainstate rebuild required\n");
+        return false;
+    }
+
+    LOCK(cs_main);
+    const uint256 validated = coinsdb->GetAssetCommitValidatedTip();
+    uint256 assetTip;
+    const bool haveAssetTip = passetsdb && passetsdb->ReadAssetDumpTip(assetTip);
+    const uint256 best = coinsdb->GetBestBlock();
+    const std::vector<uint256> heads = coinsdb->GetHeadBlocks();
+    const bool interrupted = best.IsNull() && heads.size() == 2 && !heads[0].IsNull();
+    const bool complete = !best.IsNull() && heads.empty();
+    if (!interrupted && !complete)
+        return false;
+
+    // The certified tip is the coins tip of the flush that was interrupted,
+    // or empty when that flush was the first one. Anything else was never
+    // certified and still needs the full rebuild.
+    if (interrupted && !validated.IsNull() && validated != heads[1])
+        return false;
+    if (interrupted && validated.IsNull() && !heads[1].IsNull())
+        return false;
+
+    if (interrupted && !RepairInterruptedCoins(params, coinsdb))
+        return false;
+
+    const uint256 coinsTip = coinsdb->GetBestBlock();
+    if (coinsTip.IsNull())
+        return false;
+
+    // The asset dump committed and the process died before certification.
+    if (haveAssetTip && assetTip == coinsTip) {
+        if (!coinsdb->ClearAssetCommitPending(coinsTip))
+            return false;
+        LogPrintf("Certified the asset database at coins tip %s\n", coinsTip.ToString());
+        return true;
+    }
+    if (haveAssetTip && !validated.IsNull() && assetTip != validated)
+        return false;
+
+    auto coinsIt = mapBlockIndex.find(coinsTip);
+    if (coinsIt == mapBlockIndex.end())
+        return false;
+    const CBlockIndex* pindexCoins = coinsIt->second;
+
+    const CBlockIndex* pindexCertified = nullptr;
+    if (!validated.IsNull()) {
+        auto it = mapBlockIndex.find(validated);
+        if (it == mapBlockIndex.end())
+            return false;
+        pindexCertified = it->second;
+    } else {
+        auto it = mapBlockIndex.find(params.GetConsensus().hashGenesisBlock);
+        if (it == mapBlockIndex.end())
+            return false;
+        pindexCertified = it->second;
+    }
+
+    if (pindexCoins->GetAncestor(pindexCertified->nHeight) != pindexCertified)
+        return false;
+
+    for (const CBlockIndex* pindex = pindexCoins; pindex && pindex != pindexCertified; pindex = pindex->pprev) {
+        if (!(pindex->nStatus & BLOCK_HAVE_DATA) || !(pindex->nStatus & BLOCK_HAVE_UNDO))
+            return false;
+    }
+
+    if (pindexCoins != pindexCertified) {
+        CCoinsViewCache cache(coinsdb);
+        // ConnectBlock already flushed mineable schedules. Undo those blocks
+        // here; asset metadata is still at the certified tip and must not move.
+        CMineableAssetsCache mineableLayer(pmineablecache);
+        CMineableAssetsView* mineableView = pmineablecache ? &mineableLayer : nullptr;
+        for (const CBlockIndex* cursor = pindexCoins; cursor != pindexCertified; cursor = cursor->pprev) {
+            CBlock block;
+            if (!ReadBlockFromDisk(block, cursor, params.GetConsensus()))
+                return error("RecoverUncertifiedChainstate(): ReadBlockFromDisk failed at %d", cursor->nHeight);
+            if (DisconnectBlock(block, cursor, cache, nullptr, false, false, mineableView) == DISCONNECT_FAILED)
+                return error("RecoverUncertifiedChainstate(): DisconnectBlock failed at %d", cursor->nHeight);
+        }
+        if (!cache.Flush())
+            return error("RecoverUncertifiedChainstate(): failed to flush coins at the certified tip");
+        if (mineableView && !mineableLayer.Flush())
+            return error("RecoverUncertifiedChainstate(): failed to flush mineable schedules");
+    }
+
+    const uint256 certifiedHash = pindexCertified->GetBlockHash();
+    if (coinsdb->GetBestBlock() != certifiedHash)
+        return false;
+    if (passetsdb && !passetsdb->WriteAssetDumpTip(certifiedHash))
+        return false;
+    if (!coinsdb->ClearAssetCommitPending(certifiedHash))
+        return false;
+    LogPrintf("Restored chainstate to certified asset tip %s (height %d)\n",
+              certifiedHash.ToString(), pindexCertified->nHeight);
     return true;
 }
 

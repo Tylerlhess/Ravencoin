@@ -490,6 +490,13 @@ public:
 /** Replay blocks that aren't fully applied to the database. */
 bool ReplayBlocks(const CChainParams& params, CCoinsView* view);
 
+/**
+ * Roll an uncertified chainstate back to the last tip where coins and the
+ * asset database were both durable. Returns false when the asset dump itself
+ * was torn or the certified tip cannot be reached, and the caller rebuilds.
+ */
+bool RecoverUncertifiedChainstate(const CChainParams& params, CCoinsViewDB* coinsdb);
+
 /** Find the last common block between the parameter chain and a locator. */
 CBlockIndex* FindForkInGlobalIndex(const CChain& chain, const CBlockLocator& locator);
 

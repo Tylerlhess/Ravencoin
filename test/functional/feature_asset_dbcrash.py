@@ -58,7 +58,8 @@ class AssetReplayCrashTest(RavenTestFramework):
         with open(os.path.join(node.datadir, 'regtest', 'debug.log'), encoding='utf-8') as log:
             debug_log = log.read()
         assert 'Simulating a crash. Goodbye.' in debug_log
-        assert 'Asset database state is interrupted or not certified' in debug_log
+        assert 'Restored chainstate to certified asset tip' in debug_log
+        assert 'rebuilding chainstate' not in debug_log
         assert 'Replaying blocks' not in debug_log
         assert_equal(node.getassetdata(asset_name), asset_data)
 
