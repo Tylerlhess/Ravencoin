@@ -591,6 +591,8 @@ public:
                         int pqAssetActivationHeight = -1);
     /** Drop transactions the PQ anchor bind rejects at the new tip, and their descendants. */
     void removeForAnchorBind(CCoinsViewCache* pcoins, int pqAssetActivationHeight);
+    /** Drop transactions whose authorization chain no longer reaches an anchored owner. */
+    void removeForAuthChain(CCoinsViewCache* pcoins, int pqAssetActivationHeight);
     void removeConflicts(const CTransaction &tx);
     void removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight,
                         ConnectedBlockAssetData& connectedBlockData,

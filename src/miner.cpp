@@ -7,10 +7,14 @@
 #include "miner.h"
 
 #include "amount.h"
+#include "assets/anchorbind.h"
+#include "assets/authchain.h"
 #include "chain.h"
 #include "chainparams.h"
 #include "coins.h"
+#include "consensus/authchain.h"
 #include "consensus/consensus.h"
+#include "consensus/pqanchorbind.h"
 #include "consensus/tx_verify.h"
 #include "consensus/merkle.h"
 #include "consensus/validation.h"
@@ -35,7 +39,42 @@
 #include <boost/thread.hpp>
 #include <algorithm>
 #include <queue>
+#include <set>
 #include <utility>
+
+/** Trial a package against the chains already chosen for this block.
+ *  Two mempool transactions can each be valid at the tip and close a loop
+ *  once both are in the same block. The trial is discarded when the package
+ *  does not hold, so a later package still sees only what was accepted. */
+static bool KeepAuthChainPackage(const std::vector<CTxMemPool::txiter>& package, const CCoinsViewCache& view,
+                                 CAuthChainCache* selectedAuth, CAnchorBindCache* selectedAnchor, int nHeight)
+{
+    if (!selectedAuth || !selectedAnchor || package.empty() || !AreAssetAuthDeployed())
+        return true;
+    const int activation = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
+    if (activation < 0 || nHeight < activation)
+        return true;
+
+    CAuthChainCache authTrial(selectedAuth);
+    CAnchorBindCache anchorTrial(selectedAnchor);
+    for (CTxMemPool::txiter it : package) {
+        const CTransaction& tx = it->GetTx();
+        std::vector<Coin> coins;
+        AnchorBindInputCoins(tx, view, coins);
+        CValidationState state;
+        if (!CheckPQAnchorBind(tx, coins, anchorTrial, activation, nHeight, true, state) ||
+            !CheckAuthChain(tx, coins, authTrial, anchorTrial, activation, nHeight, true, state))
+            return false;
+        std::string strError;
+        if (!ApplyPQAnchorBind(tx, coins, anchorTrial, activation, nHeight, strError))
+            return false;
+        std::set<std::string> touched;
+        std::set<uint256> fresh;
+        if (!ApplyAuthChain(tx, coins, authTrial, activation, nHeight, touched, fresh, strError))
+            return false;
+    }
+    return authTrial.Flush() && anchorTrial.Flush();
+}
 
 
 extern std::vector<CWalletRef> vpwallets;
@@ -398,6 +437,8 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
     // mapModifiedTx will store sorted packages after they are modified
     // because some of their txs are already in the block
     indexed_modified_transaction_set mapModifiedTx;
+    std::unique_ptr<CAuthChainCache> selectedAuth(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
+    std::unique_ptr<CAnchorBindCache> selectedAnchor(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
     // Keep track of entries that failed inclusion, to avoid duplicate work
     CTxMemPool::setEntries failedTx;
 
@@ -509,6 +550,22 @@ void BlockAssembler::addPackageTxs(int &nPackagesSelected, int &nDescendantsUpda
         // Package can be added. Sort the entries in a valid order.
         std::vector<CTxMemPool::txiter> sortedEntries;
         SortForBlock(ancestors, iter, sortedEntries);
+
+        if (!KeepAuthChainPackage(sortedEntries, view, selectedAuth.get(), selectedAnchor.get(), nHeight)) {
+            if (fUsingModified) {
+                mapModifiedTx.get<ancestor_score>().erase(modit);
+                failedTx.insert(iter);
+            }
+
+            ++nConsecutiveFailed;
+
+            if (nConsecutiveFailed > MAX_CONSECUTIVE_FAILURES &&
+                    (nBlockWeight > nBlockMaxWeight - 4000 ||
+                     nBlockSerializedSize > nBlockMaxSerializedSize - 1000)) {
+                break;
+            }
+            continue;
+        }
 
         for (size_t i=0; i<sortedEntries.size(); ++i) {
             AddToBlock(sortedEntries[i], GetTransactionResources(sortedEntries[i]->GetTx(), view));

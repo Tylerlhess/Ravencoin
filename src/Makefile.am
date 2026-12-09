@@ -260,6 +260,7 @@ libraven_server_a_SOURCES = \
   consensus/consensus.cpp \
   consensus/tx_verify.cpp \
   consensus/pqanchorbind.cpp \
+  consensus/authchain.cpp \
   httprpc.cpp \
   httpserver.cpp \
   init.cpp \
@@ -278,6 +279,7 @@ libraven_server_a_SOURCES = \
   assets/mineable.cpp \
   assets/mineabledb.cpp \
   assets/anchorbind.cpp \
+  assets/authchain.cpp \
   assets/snapshotrequestdb.cpp \
   assets/assetsnapshotdb.cpp \
   assets/rewards.cpp \

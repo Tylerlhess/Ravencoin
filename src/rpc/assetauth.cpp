@@ -1376,7 +1376,11 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         return true;
     };
 
-    // First pass: sign with placeholder change to get an accurate size
+    // First pass: sign with placeholder change to get an accurate size.
+    // The carrier is part of that size. Change is applied on the copy.
+    std::string strCarrier;
+    if (!pwallet->AppendAuthChainCarrier(mtx.vout, strCarrier))
+        throw JSONRPCError(RPC_WALLET_ERROR, strCarrier);
     CMutableTransaction mtxForSize = mtx;
     if (nChangeOutputIndex >= 0)
         mtxForSize.vout[nChangeOutputIndex].nValue = nRvnIn - nTotalRvnOut;

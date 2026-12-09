@@ -25,6 +25,7 @@
 #include "key.h"
 #include "validation.h"
 #include "assets/anchorbind.h"
+#include "assets/authchain.h"
 #include "assets/mineabledb.h"
 #include "miner.h"
 #include "netbase.h"
@@ -319,6 +320,11 @@ void PrepareShutdown()
         panchorbindcache = nullptr;
         delete panchorbinddb;
         panchorbinddb = nullptr;
+
+        delete pauthchaincache;
+        pauthchaincache = nullptr;
+        delete pauthchaindb;
+        pauthchaindb = nullptr;
 
         delete pmessagechanneldb;
         pmessagechanneldb = nullptr;
@@ -1600,6 +1606,10 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                     panchorbindcache = nullptr;
                     delete panchorbinddb;
                     panchorbinddb = nullptr;
+                    delete pauthchaincache;
+                    pauthchaincache = nullptr;
+                    delete pauthchaindb;
+                    pauthchaindb = nullptr;
 
                     //  Rewards
                     delete pSnapshotRequestDb;
@@ -1627,6 +1637,12 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                     pmineablecache = new CMineableAssetsCache(pmineabledb);
                     panchorbinddb = new CAnchorBindDB(nBlockTreeDBCache, false, fReset || fReindexChainState);
                     panchorbindcache = new CAnchorBindCache(panchorbinddb);
+                    pauthchaindb = new CAuthChainDB(nBlockTreeDBCache, false, fReset || fReindexChainState);
+                    pauthchaincache = new CAuthChainCache(pauthchaindb);
+                    if (!pauthchaincache->Load()) {
+                        strLoadError = _("Failed to load the authorization chain index");
+                        break;
+                    }
                     passetsVerifierCache = new CLRUCache<std::string, CNullAssetTxVerifierString>(
                             MAX_CACHE_ASSETS_SIZE);
                     passetsQualifierCache = new CLRUCache<std::string, int8_t>(MAX_CACHE_ASSETS_SIZE);
@@ -1911,6 +1927,10 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                     assert(chainActive.Tip() != nullptr);
                     if (!CatchUpAnchorBind(chainparams)) {
                         strLoadError = _("Unable to rebuild the PQ anchor bind index. You will need to rebuild the database using -reindex-chainstate.");
+                        break;
+                    }
+                    if (!CatchUpAuthChain(chainparams)) {
+                        strLoadError = _("Unable to rebuild the authorization chain index. You will need to rebuild the database using -reindex-chainstate.");
                         break;
                     }
                 }

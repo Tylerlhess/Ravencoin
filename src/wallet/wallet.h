@@ -1015,10 +1015,12 @@ public:
     //! True if dest is Hash160 of a PQ key, PQ script or P2AH this wallet knows: a holder
     //! ID that looks like a P2PKH address, has no private key, and burns any RVN paid to it.
     bool IsOwnAssetID(const CTxDestination& dest) const;
-    //! Fails if a transaction with these outputs would put an owner token at a P2AH whose
-    //! preimage, known to this wallet, can't be satisfied without that token, or would pay
-    //! RVN to an own asset ID.
+    //! Fails if these outputs would put an owner token at a P2AH that names that token,
+    //! at a P2AH whose authorization chain does not reach a PQ-anchored owner, or would
+    //! pay RVN to an own asset ID.
     bool CheckOutputsNotLost(const std::vector<CTxOut>& vout, std::string& strFailReason) const;
+    //! Append one OP_RETURN publishing P2AH preimages this wallet knows and the index does not.
+    bool AppendAuthChainCarrier(std::vector<CTxOut>& vout, std::string& strFailReason) const;
 
     //! Adds a watch-only address to the store, and saves it to disk.
     bool AddWatchOnly(const CScript& dest, int64_t nCreateTime);

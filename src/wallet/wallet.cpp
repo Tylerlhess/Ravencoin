@@ -40,6 +40,7 @@
 
 #include <assert.h>
 #include <cstdio>
+#include <set>
 
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/thread.hpp>
@@ -48,6 +49,8 @@
 
 #include "assets/assets.h"
 #include "assets/anchorbind.h"
+#include "assets/authchain.h"
+#include "consensus/authchain.h"
 
 std::vector<CWalletRef> vpwallets;
 /** Transaction fee set by the user */
@@ -5010,6 +5013,8 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
 
                 if (!CheckOutputsNotLost(txNew.vout, strFailReason))
                     return false;
+                if (!AppendAuthChainCarrier(txNew.vout, strFailReason))
+                    return false;
 
                 // Fill in dummy signatures for fee calculation.
                 DummySignTx(txNew, tempSet);
@@ -6180,8 +6185,30 @@ bool CWallet::IsOwnAssetID(const CTxDestination& dest) const
            std::any_of(mapAssetAuthPreimages.begin(), mapAssetAuthPreimages.end(), [&](const AssetAuthPreimageMap::value_type& e) { return matches(e.first); });
 }
 
+static bool PreimageNamesToken(const CAssetAuthPreimage& preimage, const std::string& name)
+{
+    return std::find(preimage.vOwnerAssetNames.begin(), preimage.vOwnerAssetNames.end(), name) !=
+           preimage.vOwnerAssetNames.end();
+}
+
+static bool ReadWalletPreimage(const CWallet& wallet, const uint256& program, CAssetAuthPreimage& preimage)
+{
+    std::vector<unsigned char> raw;
+    std::string strError;
+    return wallet.GetAssetAuthPreimage(program, raw) && AssetAuthPreimageStrictFromRaw(raw, preimage, strError);
+}
+
 bool CWallet::CheckOutputsNotLost(const std::vector<CTxOut>& vout, std::string& strFailReason) const
 {
+    struct Deposit {
+        std::string name;
+        uint256 program;
+        bool known;
+        CAssetAuthPreimage preimage;
+        CTxOut out;
+    };
+    std::vector<Deposit> deposits;
+
     for (const CTxOut& txout : vout) {
         if (txout.scriptPubKey.IsPayToPublicKeyHash()) {
             CTxDestination dest;
@@ -6201,19 +6228,117 @@ bool CWallet::CheckOutputsNotLost(const std::vector<CTxOut>& vout, std::string& 
         if (!GetAssetInfoFromScript(txout.scriptPubKey, name, amount) || !IsAssetNameAnOwner(name) ||
             !GetPQAssetProgramVersion(txout.scriptPubKey, program, nVersion) || nVersion != 4)
             continue;
-        std::vector<unsigned char> vchPreimage;
-        CAssetAuthPreimage preimage;
-        std::string strError;
-        if (!GetAssetAuthPreimage(program, vchPreimage) || !AssetAuthPreimageStrictFromRaw(vchPreimage, preimage, strError))
-            continue;
-        // The other named tokens can still spend the P2AH if there are enough of them
-        const auto named = std::find(preimage.vOwnerAssetNames.begin(), preimage.vOwnerAssetNames.end(), name);
-        if (named != preimage.vOwnerAssetNames.end() && preimage.vOwnerAssetNames.size() - 1 < preimage.nRequired) {
+        Deposit deposit;
+        deposit.name = name;
+        deposit.program = program;
+        deposit.out = txout;
+        deposit.known = ReadWalletPreimage(*this, program, deposit.preimage);
+        // Naming this token as a mover locks the route, whether or not the
+        // other names could have met nRequired on their own.
+        if (deposit.known && PreimageNamesToken(deposit.preimage, name)) {
             strFailReason = strprintf(_("Sending owner token %s to the P2AH %s would lock it permanently: spending from that P2AH requires moving this same token"),
                                       name, EncodeDestination(CAssetAuthID(program)));
             return false;
         }
+        deposits.push_back(deposit);
     }
+
+    LOCK(cs_main);
+    if (!pauthchaincache || !panchorbindcache || !AreAssetAuthDeployed() || !chainActive.Tip())
+        return true;
+    const int activation = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
+    const int nextHeight = chainActive.Height() + 1;
+    if (activation < 0 || nextHeight < activation)
+        return true;
+
+    std::vector<CTxOut> chainOuts;
+    std::vector<CAssetAuthPreimage> reveal;
+    std::set<uint256> seen;
+    for (Deposit& deposit : deposits) {
+        CAssetAuthPreimage stored;
+        const bool indexed = pauthchaincache->GetPreimage(deposit.program, stored);
+        if (!deposit.known && indexed) {
+            deposit.known = true;
+            deposit.preimage = stored;
+        }
+        if (deposit.known && PreimageNamesToken(deposit.preimage, deposit.name)) {
+            strFailReason = strprintf(_("Sending owner token %s to the P2AH %s would lock it permanently: spending from that P2AH requires moving this same token"),
+                                      deposit.name, EncodeDestination(CAssetAuthID(deposit.program)));
+            return false;
+        }
+        if (!deposit.known) {
+            strFailReason = strprintf(_("Sending owner token %s to the P2AH %s would lock it permanently: its authorization chain is not known"),
+                                      deposit.name, EncodeDestination(CAssetAuthID(deposit.program)));
+            return false;
+        }
+        chainOuts.push_back(deposit.out);
+        if (!indexed && seen.insert(deposit.program).second)
+            reveal.push_back(deposit.preimage);
+    }
+    if (chainOuts.empty())
+        return true;
+    if (!reveal.empty())
+        chainOuts.emplace_back(0, AuthChainCarrierScript(reveal));
+
+    CMutableTransaction probe;
+    probe.vout = std::move(chainOuts);
+    CValidationState state;
+    const std::vector<Coin> noInputs;
+    if (!CheckAuthChain(CTransaction(probe), noInputs, *pauthchaincache, *panchorbindcache,
+                        activation, nextHeight, true, state)) {
+        strFailReason = _("Sending an owner token to a P2AH whose authorization chain does not trace back to a PQ-anchored asset would lock it permanently");
+        return false;
+    }
+    return true;
+}
+
+bool CWallet::AppendAuthChainCarrier(std::vector<CTxOut>& vout, std::string& strFailReason) const
+{
+    LOCK(cs_main);
+    if (!pauthchaincache || !AreAssetAuthDeployed() || !chainActive.Tip())
+        return true;
+    const int activation = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
+    if (activation < 0 || chainActive.Height() + 1 < activation)
+        return true;
+
+    std::vector<CAssetAuthPreimage> needed;
+    std::set<uint256> seen;
+    for (const CTxOut& txout : vout) {
+        if (!txout.scriptPubKey.IsP2AHHeldAssetScript())
+            continue;
+        std::string name;
+        CAmount amount = 0;
+        uint256 program;
+        int nVersion = 0;
+        if (!GetAssetInfoFromScript(txout.scriptPubKey, name, amount) || !IsAssetNameAnOwner(name) ||
+            !GetPQAssetProgramVersion(txout.scriptPubKey, program, nVersion) || nVersion != 4 ||
+            !seen.insert(program).second)
+            continue;
+        CAssetAuthPreimage stored;
+        if (pauthchaincache->GetPreimage(program, stored))
+            continue;
+        CAssetAuthPreimage preimage;
+        if (!ReadWalletPreimage(*this, program, preimage))
+            continue;
+        needed.push_back(preimage);
+    }
+    if (needed.empty())
+        return true;
+
+    for (CTxOut& txout : vout) {
+        if (txout.scriptPubKey.empty() || txout.scriptPubKey[0] != OP_RETURN)
+            continue;
+        std::vector<CAssetAuthPreimage> have;
+        if (!ParseAuthChainCarrier(txout.scriptPubKey, have)) {
+            strFailReason = _("A P2AH deposit needs its authorization preimage in the transaction's one OP_RETURN");
+            return false;
+        }
+        have.insert(have.end(), needed.begin(), needed.end());
+        txout.scriptPubKey = AuthChainCarrierScript(have);
+        txout.nValue = 0;
+        return true;
+    }
+    vout.emplace_back(0, AuthChainCarrierScript(needed));
     return true;
 }
 

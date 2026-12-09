@@ -1327,18 +1327,10 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         both = n0.addassetauthaddress(2, [owner, 'MTX!'])['address']
         self.check('transfer[owner token into a P2AH that names it with another]', Err(-25, 'lock it permanently', bug='OWNER-LOCKED-IN-OWN-P2AH'),
                    n0.transfer, owner, 1, both)
-        # A one-of-two isn't locked: the other token can still spend it, and bring this one back
+        # A one-of-two that names the token is the same lock: every mover is traced
         either = n0.addassetauthaddress(1, [owner, 'MTX!'])['address']
-        self.check('transfer[owner token into a one-of-two P2AH that names it: allowed]', Ok(bug='OWNER-LOCKED-IN-OWN-P2AH'),
+        self.check('transfer[owner token into a one-of-two P2AH that names it]', Err(-25, 'lock it permanently', bug='OWNER-LOCKED-IN-OWN-P2AH'),
                    n0.transfer, owner, 1, either)
-        self.settle()
-        n0.sendtoaddress(either, 2)
-        self.mine()
-        back = self.check('spendassetauth[one-of-two holding the token: the other token releases it]', Ok(bug='OWNER-LOCKED-IN-OWN-P2AH'),
-                          n0.spendassetauth, either, {holder: {'transfer': {owner: 1}}})
-        self.mine()
-        self.expect('OWNER-LOCKED-IN-OWN-P2AH', back is not None and n0.listmyassets(owner).get(owner) == 1,
-                    'the one-of-two did not give back %s: %s' % (owner, n0.listmyassets(owner)))
         if moved[0]:
             self.mine()
             funded = n0.sendtoaddress(p2ah, 3)
@@ -1377,8 +1369,8 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         self.mine()
         n0.sendtoaddress(holder.split('|')[1], 5)
         self.mine()
-        self.check('transfer[owner token into its own P2AH, preimage unknown]', Ok(), n0.transfer, name + '!', 1,
-                   n1.createassetauthaddress(1, [name + '!'])['address'])
+        self.check('transfer[owner token into a P2AH whose preimage is not known]', Err(-25, 'authorization chain', bug='OWNER-LOCKED-IN-OWN-P2AH'),
+                   n0.transfer, name + '!', 1, n1.createassetauthaddress(1, [name + '!'])['address'])
         self.settle()
 
         # 3. A P2AH over an asset nobody has issued can be spent by whoever issues it first.

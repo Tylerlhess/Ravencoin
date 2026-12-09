@@ -5,8 +5,10 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "assets/anchorbind.h"
+#include "assets/authchain.h"
 #include "assets/mineable.h"
 #include "assets/mineabledb.h"
+#include "consensus/authchain.h"
 #include "consensus/pqanchorbind.h"
 #include "validation.h"
 
@@ -54,6 +56,7 @@
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <set>
 #include <sstream>
 
 #include <boost/algorithm/string/replace.hpp>
@@ -703,6 +706,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             AnchorBindInputCoins(tx, view, anchorCoins);
             if (!CheckPQAnchorBind(tx, anchorCoins, *panchorbindcache, pqAssetActivationHeight,
                                    GetSpendHeight(view), true, state))
+                return false;
+        }
+        if (pauthchaincache && panchorbindcache && AreAssetAuthDeployed() && pqAssetActivationHeight >= 0) {
+            std::vector<Coin> authCoins;
+            AnchorBindInputCoins(tx, view, authCoins);
+            if (!CheckAuthChain(tx, authCoins, *pauthchaincache, *panchorbindcache, pqAssetActivationHeight,
+                                GetSpendHeight(view), true, state))
                 return false;
         }
 
@@ -2065,6 +2075,58 @@ static bool UpdateAnchorBind(const CTransaction& tx, const CCoinsViewCache& inpu
     return true;
 }
 
+static bool CommitAuthChainLayer(CAuthChainCache& layer, const uint256& blockHash)
+{
+    if (!layer.IsDirty())
+        return true;
+    CAuthChainBlockUndo undo;
+    if (!layer.BuildUndo(undo))
+        return false;
+    if ((!undo.vOwners.empty() || !undo.vPreimages.empty()) && !layer.WriteBlockUndo(blockHash, undo))
+        return false;
+    return layer.Flush();
+}
+
+static bool UndoAuthChainBlock(const uint256& blockHash, CAuthChainCache& layer)
+{
+    CAuthChainBlockUndo undo;
+    if (!layer.ReadBlockUndo(blockHash, undo))
+        return true;
+    for (const CAuthOwnerUndo& item : undo.vOwners)
+        layer.SetOwner(item.name, item.fExisted ? item.place : CAuthOwnerPlace());
+    for (const CAuthPreimageUndo& item : undo.vPreimages) {
+        if (item.fExisted)
+            layer.SetPreimage(item.program, item.preimage);
+        else
+            layer.ErasePreimage(item.program);
+    }
+    return layer.EraseBlockUndo(blockHash);
+}
+
+static bool UpdateAuthChain(const CTransaction& tx, const CCoinsViewCache& inputs, CAuthChainCache& layer,
+                            CAnchorBindCache* anchors, int pqActivationHeight, int nHeight, bool fEnforce,
+                            CValidationState& state)
+{
+    class EmptyAnchors : public CAnchorBindView
+    {
+    public:
+        bool Get(const CAnchorBindKey&, CAnchorBindState&) const override { return false; }
+        void Set(const CAnchorBindKey&, const CAnchorBindState&) override {}
+    };
+    std::vector<Coin> coins;
+    AnchorBindInputCoins(tx, inputs, coins);
+    EmptyAnchors empty;
+    const CAnchorBindView& anchorView = anchors ? static_cast<const CAnchorBindView&>(*anchors) : empty;
+    if (!CheckAuthChain(tx, coins, layer, anchorView, pqActivationHeight, nHeight, fEnforce, state))
+        return false;
+    std::set<std::string> touched;
+    std::set<uint256> fresh;
+    std::string strError;
+    if (!ApplyAuthChain(tx, coins, layer, pqActivationHeight, nHeight, touched, fresh, strError))
+        return state.DoS(100, error("%s: %s", __func__, strError), REJECT_INVALID, "bad-txns-assetauth-chain");
+    return true;
+}
+
 /** Restore the schedules a block changed, from the undo record ConnectBlock stored. */
 static bool UndoMineableBlock(const uint256& blockHash, CMineableAssetsView& mineableView)
 {
@@ -2081,7 +2143,7 @@ static bool UndoMineableBlock(const uint256& blockHash, CMineableAssetsView& min
 }
 /** RVN END */
 
-static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view, CAssetsCache* assetsCache = nullptr, bool ignoreAddressIndex = false, bool databaseMessaging = true, CMineableAssetsView* mineableView = nullptr, CAnchorBindCache* anchorView = nullptr)
+static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view, CAssetsCache* assetsCache = nullptr, bool ignoreAddressIndex = false, bool databaseMessaging = true, CMineableAssetsView* mineableView = nullptr, CAnchorBindCache* anchorView = nullptr, CAuthChainCache* authView = nullptr)
 {
     // R-01/F-05: block-contextual deployment state for every asset undo/index guard.
     const bool fAssetsDeployedCtx = AreAssetsDeployedAt(pindex->pprev);
@@ -2574,6 +2636,10 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
     }
     if (anchorView && !UndoAnchorBindBlock(pindex->GetBlockHash(), *anchorView)) {
         error("%s: failed to restore PQ anchor bind state for %s", __func__, pindex->GetBlockHash().ToString());
+        return DISCONNECT_FAILED;
+    }
+    if (authView && !UndoAuthChainBlock(pindex->GetBlockHash(), *authView)) {
+        error("%s: failed to restore authorization chain state for %s", __func__, pindex->GetBlockHash().ToString());
         return DISCONNECT_FAILED;
     }
     /** RVN END */
@@ -3221,6 +3287,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     const bool fMineableCtx = assetContext.fMineableAssetsDeployed && assetsCache && (mineableBase || mineableTip);
     // PQ anchor bind uses the same layering: a failed or template block leaves the tip unchanged.
     std::unique_ptr<CAnchorBindCache> anchorLayer(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+    std::unique_ptr<CAuthChainCache> authLayer(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
     if (fMineableCtx) {
         if (!ProcessMineableMaturityAtHeight(pindex->nHeight, mineableLayer)) {
             return state.DoS(100, error("%s: failed to process mineable maturity", __func__),
@@ -3491,6 +3558,13 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         std::pair<std::string, CBlockAssetUndo>* undoAssetData = &undoPair;
         /** RVN END */
 
+        if (authLayer &&
+            !UpdateAuthChain(tx, view, *authLayer, anchorLayer.get(), pqAssetActivationHeight, pindex->nHeight,
+                             assetContext.fAssetAuthDeployed, state)) {
+            state.SetFailedTransaction(txhash);
+            return false;
+        }
+
         if (anchorLayer &&
             !UpdateAnchorBind(tx, view, *anchorLayer, pqAssetActivationHeight, pindex->nHeight,
                               assetContext.fAssetAuthDeployed, state)) {
@@ -3547,6 +3621,10 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         return AbortNode(state, "Failed to commit PQ anchor bind state");
     if (panchorbindcache)
         panchorbindcache->SetBestBlock(pindex->GetBlockHash());
+    if (authLayer && !CommitAuthChainLayer(*authLayer, pindex->GetBlockHash()))
+        return AbortNode(state, "Failed to commit the authorization chain index");
+    if (pauthchaincache)
+        pauthchaincache->SetBestBlock(pindex->GetBlockHash());
     /** RVN END */
 
     // Write undo information to disk
@@ -3813,6 +3891,8 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
                 return AbortNode(state, "Failed to write to mineable asset database");
             if (panchorbindcache && !panchorbindcache->Flush())
                 return AbortNode(state, "Failed to write the PQ anchor bind database");
+            if (pauthchaincache && !pauthchaincache->Flush())
+                return AbortNode(state, "Failed to write the authorization chain index");
 
             // Write the reissue mempool data to database
             if (passetsdb)
@@ -3991,9 +4071,10 @@ bool static DisconnectTip(CValidationState& state, const CChainParams& chainpara
         CAssetsCache assetCache;
         CMineableAssetsCache mineableCache(pmineablecache);
         std::unique_ptr<CAnchorBindCache> anchorCache(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+        std::unique_ptr<CAuthChainCache> authCache(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
 
         assert(view.GetBestBlock() == pindexDelete->GetBlockHash());
-        if (DisconnectBlock(block, pindexDelete, view, &assetCache, false, true, pmineablecache ? &mineableCache : nullptr, anchorCache.get()) != DISCONNECT_OK)
+        if (DisconnectBlock(block, pindexDelete, view, &assetCache, false, true, pmineablecache ? &mineableCache : nullptr, anchorCache.get(), authCache.get()) != DISCONNECT_OK)
             return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
         bool flushed = view.Flush();
         assert(flushed);
@@ -4008,6 +4089,12 @@ bool static DisconnectTip(CValidationState& state, const CChainParams& chainpara
             anchorCache->SetBestBlock(previous);
             bool anchorFlushed = anchorCache->Flush();
             assert(anchorFlushed);
+        }
+        if (authCache) {
+            const uint256 previous = pindexDelete->pprev ? pindexDelete->pprev->GetBlockHash() : uint256();
+            authCache->SetBestBlock(previous);
+            bool authFlushed = authCache->Flush();
+            assert(authFlushed);
         }
     }
     LogPrint(BCLog::BENCH, "- Disconnect block: %.2fms\n", (GetTimeMicros() - nStart) * MILLI);
@@ -4286,8 +4373,10 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     {
         const TxAssetDeploymentContext assetContext =
             GetTxAssetDeploymentContextLocked(pindexNew, chainparams.GetConsensus());
-        if (assetContext.fAssetAuthDeployed && pqAssetActivationHeightAfter >= 0)
+        if (assetContext.fAssetAuthDeployed && pqAssetActivationHeightAfter >= 0) {
             mempool.removeForAnchorBind(pcoinsTip, pqAssetActivationHeightAfter);
+            mempool.removeForAuthChain(pcoinsTip, pqAssetActivationHeightAfter);
+        }
     }
 
     int64_t nTime6 = GetTimeMicros(); nTimePostConnect += nTime6 - nTime5; nTimeTotal += nTime6 - nTime1;
@@ -6075,6 +6164,7 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
     // Throwaway mineable layer: VerifyDB never writes the schedules.
     CMineableAssetsCache verifyMineable(pmineablecache);
     std::unique_ptr<CAnchorBindCache> verifyAnchor(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+    std::unique_ptr<CAuthChainCache> verifyAuth(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
     assetCache.SetVerifyDBHistoricalReplay(true);
     LogPrintf("[0%%]...");
     for (CBlockIndex* pindex = chainActive.Tip(); pindex && pindex->pprev; pindex = pindex->pprev)
@@ -6121,7 +6211,7 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
         if (nCheckLevel >= 3 && pindex == pindexState && (coins.DynamicMemoryUsage() + pcoinsTip->DynamicMemoryUsage()) <= nCoinCacheUsage) {
             assert(coins.GetBestBlock() == pindex->GetBlockHash());
             DisconnectResult res = DisconnectBlock(block, pindex, coins, &assetCache, true, false,
-                                                   pmineablecache ? &verifyMineable : nullptr, verifyAnchor.get());
+                                                   pmineablecache ? &verifyMineable : nullptr, verifyAnchor.get(), verifyAuth.get());
             if (res == DISCONNECT_FAILED) {
                 return error("VerifyDB(): *** irrecoverable inconsistency in block data at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
             }
@@ -6167,7 +6257,8 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
 
 /** Apply the effects of a block on the utxo cache, ignoring that it may already have been applied. */
 static bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs, const CChainParams& params, CAssetsCache* assetsCache = nullptr,
-                             CMineableAssetsView* mineableView = nullptr, CAnchorBindCache* anchorParent = nullptr)
+                             CMineableAssetsView* mineableView = nullptr, CAnchorBindCache* anchorParent = nullptr,
+                             CAuthChainCache* authParent = nullptr)
 {
     // TODO: merge with ConnectBlock
     const TxAssetDeploymentContext assetContext = GetTxAssetDeploymentContextLocked(pindex->pprev, params.GetConsensus());
@@ -6183,7 +6274,14 @@ static bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs,
 
     const int pqActivation = GetPQAssetActivationHeightLocked(pindex->pprev, params.GetConsensus());
     std::unique_ptr<CAnchorBindCache> anchorLayer(anchorParent ? new CAnchorBindCache(anchorParent) : nullptr);
+    std::unique_ptr<CAuthChainCache> authLayer(authParent ? new CAuthChainCache(authParent) : nullptr);
     for (const CTransactionRef& tx : block.vtx) {
+        if (authLayer) {
+            CValidationState authState;
+            if (!UpdateAuthChain(*tx, inputs, *authLayer, anchorLayer.get(), pqActivation, pindex->nHeight,
+                                 assetContext.fAssetAuthDeployed, authState))
+                return error("ReplayBlock(): authorization chain failed at %d", pindex->nHeight);
+        }
         if (anchorLayer) {
             CValidationState anchorState;
             if (!UpdateAnchorBind(*tx, inputs, *anchorLayer, pqActivation, pindex->nHeight,
@@ -6208,6 +6306,8 @@ static bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs,
         return error("ReplayBlock(): failed to commit mineable schedules at %d", pindex->nHeight);
     if (anchorLayer && !CommitAnchorBindLayer(*anchorLayer, pindex->GetBlockHash()))
         return error("ReplayBlock(): failed to commit PQ anchor bind state at %d", pindex->nHeight);
+    if (authLayer && !CommitAuthChainLayer(*authLayer, pindex->GetBlockHash()))
+        return error("ReplayBlock(): failed to commit the authorization chain index at %d", pindex->nHeight);
     return true;
 }
 
@@ -6349,11 +6449,12 @@ bool RecoverUncertifiedChainstate(const CChainParams& params, CCoinsViewDB* coin
         CMineableAssetsCache mineableLayer(pmineablecache);
         CMineableAssetsView* mineableView = pmineablecache ? &mineableLayer : nullptr;
         std::unique_ptr<CAnchorBindCache> anchorLayer(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+        std::unique_ptr<CAuthChainCache> authLayer(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
         for (const CBlockIndex* cursor = pindexCoins; cursor != pindexCertified; cursor = cursor->pprev) {
             CBlock block;
             if (!ReadBlockFromDisk(block, cursor, params.GetConsensus()))
                 return error("RecoverUncertifiedChainstate(): ReadBlockFromDisk failed at %d", cursor->nHeight);
-            if (DisconnectBlock(block, cursor, cache, nullptr, false, false, mineableView, anchorLayer.get()) == DISCONNECT_FAILED)
+            if (DisconnectBlock(block, cursor, cache, nullptr, false, false, mineableView, anchorLayer.get(), authLayer.get()) == DISCONNECT_FAILED)
                 return error("RecoverUncertifiedChainstate(): DisconnectBlock failed at %d", cursor->nHeight);
         }
         if (!cache.Flush())
@@ -6364,6 +6465,11 @@ bool RecoverUncertifiedChainstate(const CChainParams& params, CCoinsViewDB* coin
             anchorLayer->SetBestBlock(pindexCertified->GetBlockHash());
             if (!anchorLayer->Flush())
                 return error("RecoverUncertifiedChainstate(): failed to flush PQ anchor bind state");
+        }
+        if (authLayer) {
+            authLayer->SetBestBlock(pindexCertified->GetBlockHash());
+            if (!authLayer->Flush())
+                return error("RecoverUncertifiedChainstate(): failed to flush the authorization chain index");
         }
     }
 
@@ -6389,6 +6495,7 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
     CMineableAssetsCache mineableCache(pmineablecache);
     CMineableAssetsView* mineableView = pmineablecache ? &mineableCache : nullptr;
     std::unique_ptr<CAnchorBindCache> anchorCache(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+    std::unique_ptr<CAuthChainCache> authCache(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
 
     std::vector<uint256> hashHeads = view->GetHeadBlocks();
     if (hashHeads.empty()) return true; // We're already in a consistent state.
@@ -6423,7 +6530,7 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
                 return error("RollbackBlock(): ReadBlockFromDisk() failed at %d, hash=%s", pindexOld->nHeight, pindexOld->GetBlockHash().ToString());
             }
             LogPrintf("Rolling back %s (%i)\n", pindexOld->GetBlockHash().ToString(), pindexOld->nHeight);
-            DisconnectResult res = DisconnectBlock(block, pindexOld, cache, &assetsCache, false, true, mineableView, anchorCache.get());
+            DisconnectResult res = DisconnectBlock(block, pindexOld, cache, &assetsCache, false, true, mineableView, anchorCache.get(), authCache.get());
             if (res == DISCONNECT_FAILED) {
                 return error("RollbackBlock(): DisconnectBlock failed at %d, hash=%s", pindexOld->nHeight, pindexOld->GetBlockHash().ToString());
             }
@@ -6440,7 +6547,7 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
     for (int nHeight = nForkHeight + 1; nHeight <= pindexNew->nHeight; ++nHeight) {
         const CBlockIndex* pindex = pindexNew->GetAncestor(nHeight);
         LogPrintf("Rolling forward %s (%i)\n", pindex->GetBlockHash().ToString(), nHeight);
-        if (!RollforwardBlock(pindex, cache, params, &assetsCache, mineableView, anchorCache.get())) return false;
+        if (!RollforwardBlock(pindex, cache, params, &assetsCache, mineableView, anchorCache.get(), authCache.get())) return false;
     }
 
     cache.SetBestBlock(pindexNew->GetBlockHash());
@@ -6454,6 +6561,11 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
         anchorCache->SetBestBlock(pindexNew->GetBlockHash());
         if (!anchorCache->Flush())
             return error("ReplayBlocks(): Failed to flush recovered PQ anchor bind state");
+    }
+    if (authCache) {
+        authCache->SetBestBlock(pindexNew->GetBlockHash());
+        if (!authCache->Flush())
+            return error("ReplayBlocks(): Failed to flush recovered authorization chain index");
     }
     uiInterface.ShowProgress("", 100, false);
     return true;
@@ -6531,6 +6643,83 @@ bool CatchUpAnchorBind(const CChainParams& params)
         return error("CatchUpAnchorBind(): failed to flush");
     if (counted > 0)
         LogPrintf("Anchor bind database caught up through %d blocks to %s\n", counted, tipHash.ToString());
+    return true;
+}
+
+bool CatchUpAuthChain(const CChainParams& params)
+{
+    if (!pauthchaincache || !pauthchaindb)
+        return true;
+    LOCK(cs_main);
+    if (!chainActive.Tip())
+        return true;
+
+    const uint256 tipHash = chainActive.Tip()->GetBlockHash();
+    uint256 marker;
+    const bool haveMarker = pauthchaincache->BestBlock(marker);
+    if (haveMarker && marker == tipHash)
+        return true;
+
+    const int activation = GetPQAssetActivationHeightLocked(chainActive.Tip(), params.GetConsensus());
+    if (activation < 0) {
+        pauthchaincache->SetBestBlock(tipHash);
+        return pauthchaincache->Flush();
+    }
+
+    const CBlockIndex* applied = nullptr;
+    if (haveMarker) {
+        auto it = mapBlockIndex.find(marker);
+        if (it != mapBlockIndex.end() && chainActive.Contains(it->second))
+            applied = it->second;
+    }
+    if (!applied) {
+        if (!pauthchaincache->Wipe())
+            return error("CatchUpAuthChain(): failed to reset the authorization chain index");
+        const CBlockIndex* first = chainActive[activation];
+        if (!first)
+            return error("CatchUpAuthChain(): activation height %d is not on the active chain", activation);
+        applied = first->pprev;
+    }
+
+    int counted = 0;
+    for (const CBlockIndex* cursor = applied ? chainActive.Next(applied) : chainActive.Genesis();
+         cursor; cursor = chainActive.Next(cursor)) {
+        if (cursor->nHeight < activation)
+            continue;
+        CBlock block;
+        if (!ReadBlockFromDisk(block, cursor, params.GetConsensus()))
+            return error("CatchUpAuthChain(): ReadBlockFromDisk failed at %d", cursor->nHeight);
+        CBlockUndo blockUndo;
+        if (block.vtx.size() > 1) {
+            const CDiskBlockPos pos = cursor->GetUndoPos();
+            if (pos.IsNull() || !cursor->pprev ||
+                !UndoReadFromDisk(blockUndo, pos, cursor->pprev->GetBlockHash()) ||
+                blockUndo.vtxundo.size() + 1 != block.vtx.size())
+                return error("CatchUpAuthChain(): missing undo data at %d", cursor->nHeight);
+        }
+        CAuthChainCache layer(pauthchaincache);
+        for (size_t i = 0; i < block.vtx.size(); ++i) {
+            const CTransaction& tx = *block.vtx[i];
+            std::vector<Coin> coins;
+            if (!tx.IsCoinBase())
+                coins = blockUndo.vtxundo[i - 1].vprevout;
+            std::set<std::string> touched;
+            std::set<uint256> fresh;
+            std::string strError;
+            if (!ApplyAuthChain(tx, coins, layer, activation, cursor->nHeight, touched, fresh, strError))
+                return error("CatchUpAuthChain(): %s at %d", strError, cursor->nHeight);
+        }
+        if (!CommitAuthChainLayer(layer, cursor->GetBlockHash()))
+            return error("CatchUpAuthChain(): failed to commit height %d", cursor->nHeight);
+        if ((++counted % 10000) == 0)
+            LogPrintf("Authorization chain catch-up at height %d\n", cursor->nHeight);
+    }
+
+    pauthchaincache->SetBestBlock(tipHash);
+    if (!pauthchaincache->Flush())
+        return error("CatchUpAuthChain(): failed to flush");
+    if (counted > 0)
+        LogPrintf("Authorization chain index caught up through %d blocks to %s\n", counted, tipHash.ToString());
     return true;
 }
 

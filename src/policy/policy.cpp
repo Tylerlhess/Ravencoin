@@ -8,6 +8,7 @@
 
 #include "policy/policy.h"
 
+#include "consensus/authchain.h"
 #include "consensus/validation.h"
 #include "validation.h"
 #include "coins.h"
@@ -149,7 +150,9 @@ bool IsStandard(const CScript& scriptPubKey, txnouttype& whichType, const bool w
         if (m < 1 || m > n)
             return false;
     } else if (whichType == TX_NULL_DATA &&
-               (!fAcceptDatacarrier || scriptPubKey.size() > nMaxDatacarrierBytes))
+               (!fAcceptDatacarrier ||
+                (scriptPubKey.size() > nMaxDatacarrierBytes &&
+                 !(IsAuthChainCarrier(scriptPubKey) && scriptPubKey.size() <= MAX_SCRIPT_SIZE))))
         return false;
     else if (whichType == TX_RESTRICTED_ASSET_DATA && scriptPubKey.size() > MAX_OP_RETURN_RELAY)
         return false;

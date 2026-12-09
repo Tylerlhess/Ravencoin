@@ -728,7 +728,9 @@ BOOST_AUTO_TEST_CASE(own_asset_ids_and_owner_tokens_are_not_lost)
     BOOST_CHECK(wallet->CheckOutputsNotLost({rvn(classical.GetPubKey().GetID()), rvn(WitnessV2PQDestination(keyProgram)),
                                              rvn(CAssetAuthID(p2ahProgram))}, reason));
 
-    // An owner token is refused only at a known P2AH that names it
+    // Naming the deposited token locks it. A different token, and an unknown
+    // program, stay allowed here: this fixture does not activate protected
+    // assets, so the authorization-chain walk is off.
     const auto held = [](const std::string& name, const uint256& program) {
         const CKeyID id(Hash160(program.begin(), program.end()));
         CScript legacy = GetScriptForDestination(id);
@@ -746,7 +748,7 @@ BOOST_AUTO_TEST_CASE(own_asset_ids_and_owner_tokens_are_not_lost)
     GetRandBytes(unknownProgram.begin(), unknownProgram.size());
     BOOST_CHECK(wallet->CheckOutputsNotLost({held("ROOT!", unknownProgram)}, reason));
 
-    // Only a P2AH the other named tokens can't satisfy is a lock
+    // Any occurrence of the deposited token is a lock, including 1-of-n.
     const auto add = [&wallet](int required, const std::vector<std::string>& names) {
         const CAssetAuthPreimage multi((uint8_t)required, names);
         CDataStream multiStream(SER_NETWORK, PROTOCOL_VERSION);
@@ -755,8 +757,8 @@ BOOST_AUTO_TEST_CASE(own_asset_ids_and_owner_tokens_are_not_lost)
         return multi.GetHash();
     };
     BOOST_CHECK(!wallet->CheckOutputsNotLost({held("ROOT!", add(2, {"OTHER!", "ROOT!"}))}, reason));
-    BOOST_CHECK(wallet->CheckOutputsNotLost({held("ROOT!", add(1, {"OTHER!", "ROOT!"}))}, reason));
-    BOOST_CHECK(wallet->CheckOutputsNotLost({held("ROOT!", add(2, {"OTHER!", "ROOT!", "THIRD!"}))}, reason));
+    BOOST_CHECK(!wallet->CheckOutputsNotLost({held("ROOT!", add(1, {"OTHER!", "ROOT!"}))}, reason));
+    BOOST_CHECK(!wallet->CheckOutputsNotLost({held("ROOT!", add(2, {"OTHER!", "ROOT!", "THIRD!"}))}, reason));
     BOOST_CHECK(!wallet->CheckOutputsNotLost({held("ROOT!", add(3, {"OTHER!", "ROOT!", "THIRD!"}))}, reason));
 }
 

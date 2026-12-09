@@ -13,6 +13,7 @@
 #include "key.h"
 #include "validation.h"
 #include "assets/anchorbind.h"
+#include "assets/authchain.h"
 #include "assets/mineabledb.h"
 #include "assets/assets.h"
 #include "assets/assetdb.h"
@@ -98,6 +99,11 @@ TestingSetup::TestingSetup(const std::string &chainName) : BasicTestingSetup(cha
     pmineablecache = new CMineableAssetsCache(pmineabledb);
     panchorbinddb = new CAnchorBindDB(1 << 20, true, true);
     panchorbindcache = new CAnchorBindCache(panchorbinddb);
+    pauthchaindb = new CAuthChainDB(1 << 20, true, true);
+    pauthchaincache = new CAuthChainCache(pauthchaindb);
+    if (!pauthchaincache->Load()) {
+        throw std::runtime_error("Auth chain index failed to load.");
+    }
     passetsdb = new CAssetsDB(1 << 20, true, true);
     prestricteddb = new CRestrictedDB(1 << 20, true, true);
     {
@@ -136,6 +142,10 @@ TestingSetup::~TestingSetup()
     panchorbindcache = nullptr;
     delete panchorbinddb;
     panchorbinddb = nullptr;
+    delete pauthchaincache;
+    pauthchaincache = nullptr;
+    delete pauthchaindb;
+    pauthchaindb = nullptr;
     delete passetsdb;
     passetsdb = nullptr;
     delete prestricteddb;
