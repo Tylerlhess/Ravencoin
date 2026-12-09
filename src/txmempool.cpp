@@ -6,7 +6,9 @@
 
 #include "txmempool.h"
 
+#include "assets/anchorbind.h"
 #include "consensus/consensus.h"
+#include "consensus/pqanchorbind.h"
 #include "consensus/tx_verify.h"
 #include "consensus/validation.h"
 #include "validation.h"
@@ -909,6 +911,36 @@ void CTxMemPool::removeForReorg(CCoinsViewCache *pcoins, unsigned int nMemPoolHe
     for (txiter it : txToRemove) {
         CalculateDescendants(it, setAllRemoves);
     }
+    RemoveStaged(setAllRemoves, false, MemPoolRemovalReason::REORG);
+}
+
+void CTxMemPool::removeForAnchorBind(CCoinsViewCache* pcoins, int pqAssetActivationHeight)
+{
+    // The tip index is authoritative once a block connects. A transaction
+    // admitted against an earlier tip can now spend a bound anchor alone or
+    // pay a bound program, and its descendants fall with it.
+    if (!panchorbindcache || pqAssetActivationHeight < 0)
+        return;
+
+    LOCK(cs);
+    setEntries txToRemove;
+    CCoinsViewMemPool viewMemPool(pcoins, *this);
+    for (indexed_transaction_set::const_iterator it = mapTx.begin(); it != mapTx.end(); it++) {
+        const CTransaction& tx = it->GetTx();
+        CCoinsViewCache view(&viewMemPool);
+        std::vector<Coin> coins;
+        AnchorBindInputCoins(tx, view, coins);
+        CValidationState state;
+        if (!CheckPQAnchorBind(tx, coins, *panchorbindcache, pqAssetActivationHeight,
+                               pqAssetActivationHeight, true, state)) {
+            txToRemove.insert(it);
+            LogPrint(BCLog::MEMPOOL, "Removing tx %s: %s\n",
+                     tx.GetHash().ToString(), state.GetRejectReason());
+        }
+    }
+    setEntries setAllRemoves;
+    for (txiter it : txToRemove)
+        CalculateDescendants(it, setAllRemoves);
     RemoveStaged(setAllRemoves, false, MemPoolRemovalReason::REORG);
 }
 

@@ -12,6 +12,7 @@
 #include "fs.h"
 #include "key.h"
 #include "validation.h"
+#include "assets/anchorbind.h"
 #include "assets/mineabledb.h"
 #include "assets/assets.h"
 #include "assets/assetdb.h"
@@ -95,6 +96,8 @@ TestingSetup::TestingSetup(const std::string &chainName) : BasicTestingSetup(cha
     passets = new CAssetsCache();
     pmineabledb = new CMineableAssetsDB(1 << 20, true, true);
     pmineablecache = new CMineableAssetsCache(pmineabledb);
+    panchorbinddb = new CAnchorBindDB(1 << 20, true, true);
+    panchorbindcache = new CAnchorBindCache(panchorbinddb);
     passetsdb = new CAssetsDB(1 << 20, true, true);
     prestricteddb = new CRestrictedDB(1 << 20, true, true);
     {
@@ -129,6 +132,10 @@ TestingSetup::~TestingSetup()
     pmineablecache = nullptr;
     delete pmineabledb;
     pmineabledb = nullptr;
+    delete panchorbindcache;
+    panchorbindcache = nullptr;
+    delete panchorbinddb;
+    panchorbinddb = nullptr;
     delete passetsdb;
     passetsdb = nullptr;
     delete prestricteddb;

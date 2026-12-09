@@ -47,6 +47,7 @@
 #include <tinyformat.h>
 
 #include "assets/assets.h"
+#include "assets/anchorbind.h"
 
 std::vector<CWalletRef> vpwallets;
 /** Transaction fee set by the user */
@@ -3907,6 +3908,19 @@ bool CWallet::SelectCoinsMinConf(const CAmount& nTargetValue, const int nConfMin
     return true;
 }
 
+static bool IsBoundPQAnchor(const CScript& script)
+{
+    int version = 0;
+    std::vector<unsigned char> program;
+    if (!panchorbindcache || !script.IsWitnessProgram(version, program))
+        return false;
+    if ((version != 2 && version != 3) || program.size() != 32)
+        return false;
+    CAnchorBindState state;
+    return panchorbindcache->Get(CAnchorBindKey(static_cast<unsigned char>(version), uint256(program)), state)
+        && state.IsBound();
+}
+
 bool CWallet::SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, std::set<CInputCoin>& setCoinsRet, CAmount& nValueRet, const CCoinControl* coinControl) const
 {
     std::vector<COutput> vCoins(vAvailableCoins);
@@ -3953,6 +3967,18 @@ bool CWallet::SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAm
             it = vCoins.erase(it);
         else
             ++it;
+    }
+
+    // A bound anchor stays available for an explicit protected spend. Ordinary
+    // selection must leave it alone: consensus rejects spending it by itself.
+    {
+        LOCK(cs_main);
+        for (std::vector<COutput>::iterator it = vCoins.begin(); it != vCoins.end();) {
+            if (IsBoundPQAnchor(it->tx->tx->vout[it->i].scriptPubKey))
+                it = vCoins.erase(it);
+            else
+                ++it;
+        }
     }
 
     size_t nMaxChainLength = std::min(gArgs.GetArg("-limitancestorcount", DEFAULT_ANCESTOR_LIMIT), gArgs.GetArg("-limitdescendantcount", DEFAULT_DESCENDANT_LIMIT));

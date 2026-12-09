@@ -497,6 +497,9 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view);
  */
 bool RecoverUncertifiedChainstate(const CChainParams& params, CCoinsViewDB* coinsdb);
 
+/** Bring the PQ anchor-bind index up to the active tip. A matching tip is a no-op. */
+bool CatchUpAnchorBind(const CChainParams& params);
+
 /** Find the last common block between the parameter chain and a locator. */
 CBlockIndex* FindForkInGlobalIndex(const CChain& chain, const CBlockLocator& locator);
 

@@ -1323,12 +1323,31 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         }
     }
 
-    // 4. RVN change placeholder (value set after fee calculation)
+    // 4. RVN change. Leftover RVN aimed at a program whose anchor this spend
+    // already returns is added to that output, so the program still has one
+    // native output and the transaction does not grow.
     CScript rvnChangeScript = GetScriptForDestination(changeDest);
     int nChangeOutputIndex = -1;
+    int nAnchorFold = -1;
     if (nRvnIn > nTotalRvnOut) {
-        mtx.vout.push_back(CTxOut(0, rvnChangeScript));
-        nChangeOutputIndex = (int)mtx.vout.size() - 1;
+        int version = 0;
+        std::vector<unsigned char> program;
+        if (rvnChangeScript.IsWitnessProgram(version, program) &&
+            (version == 2 || version == 3) && program.size() == 32) {
+            for (unsigned int i = 0; i < mtx.vout.size(); ++i) {
+                int outVersion = 0;
+                std::vector<unsigned char> outProgram;
+                if (mtx.vout[i].scriptPubKey.IsWitnessProgram(outVersion, outProgram) &&
+                    outVersion == version && outProgram == program) {
+                    nAnchorFold = (int)i;
+                    break;
+                }
+            }
+        }
+        if (nAnchorFold < 0) {
+            mtx.vout.push_back(CTxOut(0, rvnChangeScript));
+            nChangeOutputIndex = (int)mtx.vout.size() - 1;
+        }
     }
 
     // ---- Sign and size the transaction (two passes for fee accuracy) ----
@@ -1361,6 +1380,8 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     CMutableTransaction mtxForSize = mtx;
     if (nChangeOutputIndex >= 0)
         mtxForSize.vout[nChangeOutputIndex].nValue = nRvnIn - nTotalRvnOut;
+    else if (nAnchorFold >= 0)
+        mtxForSize.vout[nAnchorFold].nValue += nRvnIn - nTotalRvnOut;
     if (!signTransaction(mtxForSize))
         throw JSONRPCError(RPC_WALLET_ERROR, "Failed to sign transaction (missing keys or preimage?)");
 
@@ -1375,7 +1396,9 @@ UniValue spendassetauth(const JSONRPCRequest& request)
 
     // Set the real change value (or drop the change output if it would be dust)
     CAmount nChange = nRvnIn - nTotalRvnOut - nFee;
-    if (nChangeOutputIndex >= 0) {
+    if (nAnchorFold >= 0) {
+        mtx.vout[nAnchorFold].nValue += nChange;
+    } else if (nChangeOutputIndex >= 0) {
         if (nChange > 546) { // dust threshold
             mtx.vout[nChangeOutputIndex].nValue = nChange;
         } else {

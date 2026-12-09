@@ -24,6 +24,7 @@
 #include "httprpc.h"
 #include "key.h"
 #include "validation.h"
+#include "assets/anchorbind.h"
 #include "assets/mineabledb.h"
 #include "miner.h"
 #include "netbase.h"
@@ -313,6 +314,11 @@ void PrepareShutdown()
         pmineablecache = nullptr;
         delete pmineabledb;
         pmineabledb = nullptr;
+
+        delete panchorbindcache;
+        panchorbindcache = nullptr;
+        delete panchorbinddb;
+        panchorbinddb = nullptr;
 
         delete pmessagechanneldb;
         pmessagechanneldb = nullptr;
@@ -1590,6 +1596,10 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                     delete passetsGlobalRestrictionCache;
                     delete pmineablecache;
                     delete pmineabledb;
+                    delete panchorbindcache;
+                    panchorbindcache = nullptr;
+                    delete panchorbinddb;
+                    panchorbinddb = nullptr;
 
                     //  Rewards
                     delete pSnapshotRequestDb;
@@ -1615,6 +1625,8 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                     prestricteddb = new CRestrictedDB(nBlockTreeDBCache, false, fReset || fReindexChainState);
                     pmineabledb = new CMineableAssetsDB(nBlockTreeDBCache, false, fReset || fReindexChainState);
                     pmineablecache = new CMineableAssetsCache(pmineabledb);
+                    panchorbinddb = new CAnchorBindDB(nBlockTreeDBCache, false, fReset || fReindexChainState);
+                    panchorbindcache = new CAnchorBindCache(panchorbinddb);
                     passetsVerifierCache = new CLRUCache<std::string, CNullAssetTxVerifierString>(
                             MAX_CACHE_ASSETS_SIZE);
                     passetsQualifierCache = new CLRUCache<std::string, int8_t>(MAX_CACHE_ASSETS_SIZE);
@@ -1897,6 +1909,10 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                         break;
                     }
                     assert(chainActive.Tip() != nullptr);
+                    if (!CatchUpAnchorBind(chainparams)) {
+                        strLoadError = _("Unable to rebuild the PQ anchor bind index. You will need to rebuild the database using -reindex-chainstate.");
+                        break;
+                    }
                 }
 
                 if (!fReset) {
